@@ -454,16 +454,26 @@ async def process_queue():
     save_history(history)
 
 def main():
-    print("🎌 AniScoop Bot is running 24/7 with Smart Queue & Scheduler!")
+    print("🎌 AniScoop Bot cycle started!")
     print(f"⏱️ Normal gap: {NORMAL_GAP_SECONDS // 60} min | Urgent gap: {URGENT_GAP_SECONDS // 60} min")
 
-    while True:
+    run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
+
+    if run_once:
+        
         try:
             collect_news_to_queue()
             asyncio.run(process_queue())
         except Exception as e:
             print(f"❌ Cycle error: {e}")
-        time.sleep(CHECK_INTERVAL_SECONDS)
-
+    else:
+    
+        while True:
+            try:
+                collect_news_to_queue()
+                asyncio.run(process_queue())
+            except Exception as e:
+                print(f"❌ Cycle error: {e}")
+            time.sleep(CHECK_INTERVAL_SECONDS)
 if __name__ == "__main__":
     main()

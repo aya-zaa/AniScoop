@@ -1,0 +1,46 @@
+name: AniScoop Auto Publisher
+
+on:
+  schedule:
+    # يعمل تلقائياً كل 10 دقائق
+    - cron: "*/10 * * * *"
+  workflow_dispatch: # يسمح لكِ بتشغيله يدوياً متى أردتِ للتجربة
+
+permissions:
+  contents: write # حتى يستطيع حفظ anime_history.json و anime_queue.json تلقائياً
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run AniScoop Bot
+        env:
+          RUN_ONCE: "true"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python main.py
+
+      - name: Save history and queue back to repo
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add anime_history.json anime_queue.json
+          git diff --staged --quiet || git commit -m "Update anime history and queue [skip ci]"
+          git push
