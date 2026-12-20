@@ -38,7 +38,7 @@ ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 CHECK_INTERVAL_SECONDS = 600        # فحص الأخبار كل 10 دقائق
 NORMAL_GAP_SECONDS = 5400           # ساعة ونصف (90 دقيقة) بين الأخبار العادية
 URGENT_GAP_SECONDS = 180            # 3 دقائق كحد أدنى بين الأخبار العاجلة
-MAX_POSTS_PER_DAY = 2               # الحد الأقصى للنشر التلقائي في اليوم
+MAX_ADMIN_DRAFTS_PER_DAY = 2        # الحد الأقصى للمسودات المرسلة للأدمن في اليوم
 MAX_RETRIES = 3                     # الحد الأقصى لمحاولات إعادة الإرسال عند الفشل
 
 client = Groq(api_key=GROQ_API_KEY)
@@ -398,12 +398,12 @@ async def process_queue():
     now = datetime.now()
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
 
-    # Count only posts actually published to the channel today
+    # حساب عدد المسودات المرسلة للأدمن اليوم فقط
     today_str = now.date().isoformat()
-    published_today = sum(
+    admin_drafts_today = sum(
         1 for h in history
-        if h.get("status") not in ("تخطي", "أُرسل للأدمن")
-        and h.get("published_at", "").startswith(today_str)
+        if h.get("status") == "أُرسل للأدمن"
+        and h.get("sent_to_admin_at", "").startswith(today_str)
     )
 
     # Pick urgent item first if available, otherwise oldest pending item
@@ -424,18 +424,14 @@ async def process_queue():
 
     required_gap = URGENT_GAP_SECONDS if is_urgent else NORMAL_GAP_SECONDS
     is_waiting_gap = last_published_at and (now - last_published_at).total_seconds() < required_gap
-    reached_daily_cap = published_today >= MAX_POSTS_PER_DAY
 
-    # Waiting period or daily cap reached -> send draft to admin and remove from auto-publish queue
-    if reached_daily_cap or is_waiting_gap:
-        if reached_daily_cap:
-            logger.info(f"Daily cap reached ({published_today}/{MAX_POSTS_PER_DAY}). Waiting until tomorrow.")
-        else:
-            remaining_min = int((required_gap - (now - last_published_at).total_seconds()) // 60)
-            label = "URGENT" if is_urgent else "normal"
-            logger.info(f"Waiting {remaining_min}m before next {label} post (pending: {len(pending_indices)}).")
+    # إذا لم يحن وقت النشر التلقائي بعد -> نرسل للأدمن مسودة (بحد أقصى 2 في اليوم)
+    if is_waiting_gap:
+        remaining_min = int((required_gap - (now - last_published_at).total_seconds()) // 60)
+        label = "URGENT" if is_urgent else "normal"
+        logger.info(f"Waiting {remaining_min}m before next {label} post (pending: {len(pending_indices)}).")
 
-        if ADMIN_CHAT_ID and not next_item.get("sent_to_admin", False):
+        if ADMIN_CHAT_ID and admin_drafts_today < MAX_ADMIN_DRAFTS_PER_DAY and not next_item.get("sent_to_admin", False):
             draft_caption = (
                 f"📌 [مسودة للجدولة]\n\n"
                 f"{next_item['icon']} [{next_item['status']}] {next_item['title_ar']}\n\n"
@@ -462,9 +458,11 @@ async def process_queue():
                     "sent_to_admin_at": now.isoformat(),
                 })
                 save_history(history)
-                logger.info(f"Sent draft to admin & removed from queue: {sent_item['title_ar']}")
+                logger.info(f"Sent draft to admin ({admin_drafts_today + 1}/{MAX_ADMIN_DRAFTS_PER_DAY}) & removed from queue: {sent_item['title_ar']}")
             except Exception as e:
                 logger.error(f"Failed to send draft to admin: {e}")
+        elif ADMIN_CHAT_ID and admin_drafts_today >= MAX_ADMIN_DRAFTS_PER_DAY:
+            logger.info(f"Admin daily draft cap reached ({admin_drafts_today}/{MAX_ADMIN_DRAFTS_PER_DAY}). Waiting for channel gap.")
         return
 
     # Ready to publish to channel — do NOT pop from queue until Telegram send succeeds
@@ -507,7 +505,7 @@ async def process_queue():
     save_queue(queue)
 
     tag = "🚨 URGENT" if is_urgent else "✅ Normal"
-    logger.info(f"{tag} Published to Telegram: {item['title_ar']} (Today: {published_today + 1}/{MAX_POSTS_PER_DAY} | Remaining: {len(queue)})")
+    logger.info(f"{tag} Published to Telegram: {item['title_ar']} (Remaining: {len(queue)})")
 
     ig_published = False
     if IG_USER_ID and IG_ACCESS_TOKEN and image_url:
@@ -524,10 +522,10 @@ async def process_queue():
         "published_at": now.isoformat(),
     })
     save_history(history)
-
+    
 def main():
     logger.info("AniScoop Bot cycle started!")
-    logger.info(f"Check: {CHECK_INTERVAL_SECONDS // 60}m | Normal gap: {NORMAL_GAP_SECONDS // 60}m | Urgent gap: {URGENT_GAP_SECONDS // 60}m | Daily cap: {MAX_POSTS_PER_DAY}")
+    logger.info(f"Check: {CHECK_INTERVAL_SECONDS // 60}m | Normal gap: {NORMAL_GAP_SECONDS // 60}m | Urgent gap: {URGENT_GAP_SECONDS // 60}m |Admin draft cap: {MAX_ADMIN_DRAFTS_PER_DAY}")
 
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
 
