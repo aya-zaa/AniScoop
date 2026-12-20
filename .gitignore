@@ -1,0 +1,4 @@
+.env
+anime_history.json
+anime_queue.json
+__pycache__/
