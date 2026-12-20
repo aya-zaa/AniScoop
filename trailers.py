@@ -100,7 +100,7 @@ HISTORY_KEEP = 300
 # ============================== Video limits ==============================
 MIN_VIDEO_SECONDS = 10
 MAX_VIDEO_SECONDS = _env_int("TRAILER_MAX_SECONDS", 180)
-IG_REEL_MAX_SECONDS = _env_int("TRAILER_IG_REEL_MAX_SECONDS", 90)
+IG_REEL_MAX_SECONDS = _env_int("TRAILER_IG_REEL_MAX_SECONDS", 180)
 TG_MAX_BYTES = 48 * 1024 * 1024      # حد Bot API هو 50MB
 IG_MAX_BYTES = 280 * 1024 * 1024
 
