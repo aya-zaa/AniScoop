@@ -1,0 +1,8 @@
+{
+  "_note": "قنوات يوتيوب الرسمية. استعملي handle (مثل @Crunchyroll) أو channel_id (يبدأ بـ UC). أي قناة لا تعمل تُتخطى بتحذير في اللوغ.",
+  "channels": [
+    { "name": "Crunchyroll", "handle": "@Crunchyroll" },
+    { "name": "Netflix Anime", "handle": "@NetflixAnime" },
+    { "name": "Aniplex USA", "channel_id": "UCDb0peSmF5rLX7BvuTcJfCw" }
+  ]
+}

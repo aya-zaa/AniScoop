@@ -1,17 +1,30 @@
 name: AniScoop Auto Publisher
 
+# ملاحظة: الجدولة الفعلية تأتي من cron-job.org كل 3 ساعات عبر workflow_dispatch.
+# أوقفنا cron */10 * * * * حتى لا يستنزف الموارد أو يعرّض يوتيوب للحظر كل 10 دقائق.
 on:
-  schedule:
-    # يعمل تلقائياً كل 10 دقائق
-    - cron: "*/10 * * * *"
-  workflow_dispatch: # يسمح لكِ بتشغيله يدوياً متى أردتِ للتجربة
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "تجربة الفيديوهات فقط (بدون نشر الأخبار أو الفيديوهات وبدون حفظ)"
+        type: boolean
+        default: false
+      force_trailer:
+        description: "تجاهل فاصل وساعات نشر الفيديوهات (للتجربة)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write # حتى يستطيع حفظ anime_history.json و anime_queue.json تلقائياً
+  contents: write # لحفظ anime_*.json و trailer_*.json تلقائياً
+
+concurrency:
+  group: aniscoop-publisher
+  cancel-in-progress: false
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -22,10 +35,32 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      # yt-dlp يحتاج بيئة JavaScript لفك تحديات يوتيوب
+      - name: Set up Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
 
-      - name: Run AniScoop Bot
+      - name: Install ffmpeg and Arabic fonts
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-noto-core fonts-dejavu-core
+
+      - name: Install dependencies
+        id: deps
+        run: pip install -r requirements.txt -r requirements-trailers.txt
+
+      - name: Write YouTube cookies (optional)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/yt_cookies.txt"
+            echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run AniScoop Bot (News)
+        if: ${{ inputs.dry_run != true }}
         env:
           RUN_ONCE: "true"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -37,10 +72,44 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python main.py
 
+      - name: Run AniScoop Trailers
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_CHANNEL_USERNAME: ${{ secrets.TELEGRAM_CHANNEL_USERNAME }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          TRAILER_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+          TRAILER_FORCE: ${{ inputs.force_trailer == true && 'true' || 'false' }}
+        run: python trailers.py
+
+      - name: Upload trailer preview (dry run only)
+        if: ${{ always() && inputs.dry_run == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trailer-preview
+          path: trailer_preview/
+          if-no-files-found: ignore
+          retention-days: 3
+
       - name: Save history and queue back to repo
+        if: ${{ always() && inputs.dry_run != true }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add anime_history.json anime_queue.json
-          git diff --staged --quiet || git commit -m "Update anime history and queue [skip ci]"
-          git push
+          for f in anime_history.json anime_queue.json trailer_queue.json trailer_history.json; do
+            [ -f "$f" ] && git add "$f"
+          done
+          if git diff --staged --quiet; then
+            echo "No state changes."
+            exit 0
+          fi
+          git commit -m "Update AniScoop state [skip ci]"
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push && exit 0
+            sleep $((i * 3))
+          done
+          echo "Failed to push state" && exit 1
