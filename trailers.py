@@ -107,7 +107,7 @@ IG_MAX_BYTES = 280 * 1024 * 1024
 # reel (الافتراضي) | announce (منشور صورة فقط) | off
 IG_MODE = os.getenv("TRAILER_IG_MODE", "reel").lower()
 # تحويل نسخة الريل لـ 9:16 بخلفية ضبابية (الأفضل لإنستغرام)
-IG_VERTICAL = os.getenv("TRAILER_IG_VERTICAL", "true").lower() == "true"
+IG_VERTICAL = os.getenv("TRAILER_IG_VERTICAL", "false").lower() == "true"
 
 TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 VISION_MODEL = os.getenv("TRAILER_VISION_MODEL", "qwen/qwen3.8-27b")
@@ -541,8 +541,8 @@ def encode_ig(workdir, src, srt, vertical=True, crf=24):
         )
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", fc, "-map", "[out]"]
     else:
-        vf = f"scale=-2:'min(1080,trunc(ih/2)*2)'{_sub_filter(srt)}"
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf", vf]
+          vf = f"scale=-2:'min(1080,trunc(ih/2)*2)'{_sub_filter(srt)}"
+          cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-vf", vf]
     cmd += [
         "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
