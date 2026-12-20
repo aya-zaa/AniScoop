@@ -12,20 +12,20 @@ from telegram import Bot
 from dotenv import load_dotenv
 from groq import Groq
 
-# Logging setup
+# Configure structured logging for CLI and GitHub Actions output.
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("AniScoop")
 
-# Load environment variables
+# Load environment variables from .env when present.
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-# Optional Instagram settings (Graph API)
+# Optional Instagram Graph API credentials.
 IG_USER_ID = os.getenv("IG_USER_ID")
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN")
 
@@ -34,16 +34,16 @@ QUEUE_FILE = "anime_queue.json"
 
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 
-# Settings (aligned with GitHub Actions 10-minute schedule)
-CHECK_INTERVAL_SECONDS = 600        # فحص الأخبار كل 10 دقائق
-NORMAL_GAP_SECONDS = 5400           # ساعة ونصف (90 دقيقة) بين الأخبار العادية
-URGENT_GAP_SECONDS = 180            # 3 دقائق كحد أدنى بين الأخبار العاجلة
-MAX_ADMIN_DRAFTS_PER_DAY = 2        # الحد الأقصى للمسودات المرسلة للأدمن في اليوم
-MAX_RETRIES = 3                     # الحد الأقصى لمحاولات إعادة الإرسال عند الفشل
+# Scheduling and retry constants.
+CHECK_INTERVAL_SECONDS = 600
+NORMAL_GAP_SECONDS = 5400
+URGENT_GAP_SECONDS = 180
+MAX_ADMIN_DRAFTS_PER_DAY = 2
+MAX_RETRIES = 3
 
 client = Groq(api_key=GROQ_API_KEY)
 
-# Fallback models list
+# Ordered LLM fallback chain for news analysis and Arabic copywriting.
 TEXT_MODELS = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
@@ -51,11 +51,12 @@ TEXT_MODELS = [
 
 VISION_MODEL = "qwen/qwen3.8-27b"
 
-# Global anime news RSS feeds
+# RSS sources for anime news ingestion.
 RSS_FEEDS = [
     "https://www.animenewsnetwork.com/all/rss.xml",
     "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss",
 ]
+
 
 # ---------- JSON Helpers ----------
 def load_json(path, default):
@@ -68,21 +69,27 @@ def load_json(path, default):
         logger.warning(f"Failed to load {path}: {e}")
         return default
 
+
 def save_json(path, data):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
+
 def load_history():
     return load_json(HISTORY_FILE, [])
+
 
 def save_history(history):
     save_json(HISTORY_FILE, history[-200:])
 
+
 def load_queue():
     return load_json(QUEUE_FILE, [])
 
+
 def save_queue(queue):
     save_json(QUEUE_FILE, queue)
+
 
 # ---------- Image Extraction & Safety Check ----------
 def extract_image_url(entry):
@@ -108,8 +115,24 @@ def extract_image_url(entry):
             pass
     return None
 
+
+def _clean_anime_query(title_en):
+    """Strip common release/marketing tokens to improve Jikan search recall."""
+    stop_words = {
+        "season", "part", "cour", "anime", "announced", "announces",
+        "trailer", "pv", "teaser", "visual", "key", "episode", "episodes",
+        "film", "movie", "ova", "oad", "2025", "2026", "2027", "2028",
+    }
+    tokens = []
+    for raw in title_en.replace(":", " ").replace("-", " ").split():
+        low = raw.lower().strip("()[]\"',.")
+        if low and low not in stop_words and not low.isdigit():
+            tokens.append(raw.strip("()[]\"',."))
+    return " ".join(tokens[:4]) if tokens else " ".join(title_en.split()[:3])
+
+
 def find_safe_image_candidates(entry, title_en):
-    """Collect candidate images from RSS, full article page, and Jikan (MyAnimeList) API."""
+    """Collect candidate images from RSS, article HTML, and Jikan API."""
     candidates = []
 
     primary = extract_image_url(entry)
@@ -134,26 +157,49 @@ def find_safe_image_candidates(entry, title_en):
             pass
 
     try:
-        clean_title = " ".join(title_en.split()[:4])
+        clean_title = _clean_anime_query(title_en)
         jikan_url = "https://api.jikan.moe/v4/anime"
-        jr = requests.get(jikan_url, params={"q": clean_title, "limit": 2}, timeout=8).json()
+        jr = requests.get(jikan_url, params={"q": clean_title, "limit": 4}, timeout=8).json()
         for anime in jr.get("data", []):
-            img_url = anime.get("images", {}).get("jpg", {}).get("large_image_url")
-            if img_url and img_url not in candidates:
-                candidates.append(img_url)
+            imgs = anime.get("images", {})
+            for fmt in ("jpg", "webp"):
+                for size_key in ("large_image_url", "image_url"):
+                    img_url = imgs.get(fmt, {}).get(size_key)
+                    if img_url and img_url not in candidates:
+                        candidates.append(img_url)
     except Exception:
         pass
 
     return candidates
 
-def get_best_safe_image(entry, title_en):
-    candidates = find_safe_image_candidates(entry, title_en)
-    for idx, url in enumerate(candidates, 1):
-        logger.info(f"Checking image candidate {idx}/{len(candidates)}: {url}")
-        if is_image_safe(url):
-            return url
-    logger.warning("No safe image found across all sources; posting text only.")
+
+def get_best_safe_image(entry, title_en, max_search_rounds=3):
+    """Iteratively search and validate candidate images until one passes safety checks."""
+    queries = [
+        title_en,
+        _clean_anime_query(title_en),
+        " ".join(title_en.split()[:2]),
+    ]
+    seen_urls = set()
+
+    for round_num in range(1, max_search_rounds + 1):
+        query = queries[(round_num - 1) % len(queries)]
+        candidates = find_safe_image_candidates(entry, query)
+
+        for idx, url in enumerate(candidates, 1):
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            logger.info(f"[Round {round_num}] Checking image candidate {idx}/{len(candidates)}: {url}")
+            if is_image_safe(url):
+                return url
+
+        if round_num < max_search_rounds:
+            time.sleep(1.5)
+
+    logger.warning(f"No safe image found after {max_search_rounds} rounds for: {title_en}")
     return None
+
 
 def fetch_full_article_text(link):
     try:
@@ -165,6 +211,7 @@ def fetch_full_article_text(link):
     except Exception:
         return ""
 
+
 def is_image_safe(image_url):
     if not image_url:
         return False
@@ -172,7 +219,7 @@ def is_image_safe(image_url):
         img_resp = requests.get(
             image_url,
             timeout=10,
-            headers={"User-Agent": "Mozilla/5.0"}
+            headers={"User-Agent": "Mozilla/5.0"},
         )
         img_resp.raise_for_status()
         content_type = img_resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
@@ -214,6 +261,7 @@ def is_image_safe(image_url):
     except Exception as e:
         logger.warning(f"Image safety check failed: {e}")
         return False
+
 
 # ---------- AI News Analysis & Arabic Post Generation ----------
 def analyze_and_write_post(title, summary, recent_history):
@@ -271,6 +319,7 @@ Content: {summary}
 
     raise RuntimeError(f"All models failed. Last error: {last_error}")
 
+
 # ---------- Instagram Publisher ----------
 def publish_to_instagram(image_url, caption, max_attempts=2):
     if not (IG_USER_ID and IG_ACCESS_TOKEN and image_url):
@@ -301,13 +350,13 @@ def publish_to_instagram(image_url, caption, max_attempts=2):
             if "id" in r2:
                 logger.info(f"Published to Instagram! ID: {r2['id']}")
                 return True
-            else:
-                logger.warning(f"Instagram publish failed (attempt {attempt}/{max_attempts}): {r2}")
+            logger.warning(f"Instagram publish failed (attempt {attempt}/{max_attempts}): {r2}")
         except Exception as e:
             logger.warning(f"Instagram error (attempt {attempt}/{max_attempts}): {e}")
         time.sleep(2)
 
     return False
+
 
 # ---------- Step 1: Collect & Queue New News (Oldest -> Newest) ----------
 def collect_news_to_queue():
@@ -331,7 +380,6 @@ def collect_news_to_queue():
                 full_text = fetch_full_article_text(link)
                 article_content = full_text if len(full_text) > len(short_summary) else short_summary
 
-                # Skip articles with almost no content to reduce hallucination risk
                 if len(article_content.strip()) < 60:
                     logger.info(f"Skipped (insufficient source text): {title[:50]}")
                     continue
@@ -346,7 +394,18 @@ def collect_news_to_queue():
                     save_history(history)
                     continue
 
-                safe_image_url = get_best_safe_image(entry, title)
+                # Require a verified safe image before persisting an item in the queue.
+                safe_image_url = get_best_safe_image(entry, title, max_search_rounds=3)
+                if not safe_image_url:
+                    logger.warning(f"Not queuing (no safe image found): {title[:60]}")
+                    history.append({
+                        "link": link,
+                        "title_en": title,
+                        "status": "تخطي - بلا صورة",
+                    })
+                    known_links.add(link)
+                    save_history(history)
+                    continue
 
                 status_tag = ai_data.get("status", "رسمي")
                 is_urgent = bool(ai_data.get("is_urgent", False))
@@ -365,6 +424,7 @@ def collect_news_to_queue():
                     "is_urgent": is_urgent,
                     "queue_state": "pending",
                     "retries": 0,
+                    "ig_retries": 0,
                     "source_excerpt": article_content[:400],
                     "queued_at": datetime.now().isoformat(),
                 })
@@ -379,26 +439,47 @@ def collect_news_to_queue():
     if added_count:
         logger.info(f"Total newly queued: {added_count}")
 
+
 # ---------- Step 2: Publish Next Due Item from Queue ----------
 async def process_queue():
     queue = load_queue()
     if not queue:
         return
 
-    # Only consider items that haven't permanently failed
+    history = load_history()
+
+    # Drop legacy queued items that have no image so they never fall back to text-only posts.
+    cleaned_queue = []
+    dropped_no_img = 0
+    for item in queue:
+        if item.get("queue_state", "pending") == "pending" and not item.get("image_url"):
+            dropped_no_img += 1
+            history.append({
+                "link": item.get("link", ""),
+                "title_en": item.get("title_en", ""),
+                "title_ar": item.get("title_ar", ""),
+                "status": "تجاهل - بلا صورة محفوظة",
+            })
+            logger.warning(f"Ignored queued item without image: {item.get('title_ar', item.get('link'))}")
+        else:
+            cleaned_queue.append(item)
+
+    if dropped_no_img:
+        queue = cleaned_queue
+        save_queue(queue)
+        save_history(history)
+
     pending_indices = [
         i for i, item in enumerate(queue)
-        if item.get("queue_state", "pending") == "pending"
+        if item.get("queue_state", "pending") == "pending" and item.get("image_url")
     ]
     if not pending_indices:
-        logger.info("No pending items in queue (only failed/other items remain).")
+        logger.info("No pending items with images in queue.")
         return
 
-    history = load_history()
     now = datetime.now()
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
 
-    # حساب عدد المسودات المرسلة للأدمن اليوم فقط
     today_str = now.date().isoformat()
     admin_drafts_today = sum(
         1 for h in history
@@ -406,49 +487,44 @@ async def process_queue():
         and h.get("sent_to_admin_at", "").startswith(today_str)
     )
 
-    # Pick urgent item first if available, otherwise oldest pending item
-    urgent_index = next(
-        (i for i in pending_indices if queue[i].get("is_urgent", False)),
-        None,
+    # Prioritize urgent items first while preserving FIFO order within each tier.
+    ordered_indices = sorted(
+        pending_indices,
+        key=lambda i: (0 if queue[i].get("is_urgent", False) else 1, i),
     )
-    next_index = urgent_index if urgent_index is not None else pending_indices[0]
-    next_item = queue[next_index]
-    is_urgent = next_item.get("is_urgent", False)
 
-    # Calculate elapsed time since last REAL channel publish (excluding skipped & admin drafts)
     last_published_at = None
     for h in reversed(history):
-        if h.get("status") not in ("تخطي", "أُرسل للأدمن") and h.get("published_at"):
+        if h.get("status") not in ("تخطي", "تخطي - بلا صورة", "تجاهل - بلا صورة محفوظة", "أُرسل للأدمن") and h.get("published_at"):
             last_published_at = datetime.fromisoformat(h["published_at"])
             break
 
-    required_gap = URGENT_GAP_SECONDS if is_urgent else NORMAL_GAP_SECONDS
+    first_item = queue[ordered_indices[0]]
+    first_is_urgent = first_item.get("is_urgent", False)
+    required_gap = URGENT_GAP_SECONDS if first_is_urgent else NORMAL_GAP_SECONDS
     is_waiting_gap = last_published_at and (now - last_published_at).total_seconds() < required_gap
 
-    # إذا لم يحن وقت النشر التلقائي بعد -> نرسل للأدمن مسودة (بحد أقصى 2 في اليوم)
     if is_waiting_gap:
         remaining_min = int((required_gap - (now - last_published_at).total_seconds()) // 60)
-        label = "URGENT" if is_urgent else "normal"
+        label = "URGENT" if first_is_urgent else "normal"
         logger.info(f"Waiting {remaining_min}m before next {label} post (pending: {len(pending_indices)}).")
 
-        if ADMIN_CHAT_ID and admin_drafts_today < MAX_ADMIN_DRAFTS_PER_DAY and not next_item.get("sent_to_admin", False):
+        if ADMIN_CHAT_ID and admin_drafts_today < MAX_ADMIN_DRAFTS_PER_DAY and not first_item.get("sent_to_admin", False):
             draft_caption = (
                 f"📌 [مسودة للجدولة]\n\n"
-                f"{next_item['icon']} [{next_item['status']}] {next_item['title_ar']}\n\n"
-                f"{next_item['post_body']}\n\n"
+                f"{first_item['icon']} [{first_item['status']}] {first_item['title_ar']}\n\n"
+                f"{first_item['post_body']}\n\n"
                 f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
             )
             try:
-                img_url = next_item.get("image_url")
-                if img_url and len(draft_caption) <= 1024:
+                img_url = first_item["image_url"]
+                if len(draft_caption) <= 1024:
                     await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url, caption=draft_caption)
                 else:
-                    if img_url:
-                        await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url)
+                    await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url)
                     await bot.send_message(chat_id=ADMIN_CHAT_ID, text=draft_caption)
 
-                # Remove from queue ONLY after successful send to admin
-                sent_item = queue.pop(next_index)
+                sent_item = queue.pop(ordered_indices[0])
                 save_queue(queue)
                 history.append({
                     "link": sent_item["link"],
@@ -458,74 +534,113 @@ async def process_queue():
                     "sent_to_admin_at": now.isoformat(),
                 })
                 save_history(history)
-                logger.info(f"Sent draft to admin ({admin_drafts_today + 1}/{MAX_ADMIN_DRAFTS_PER_DAY}) & removed from queue: {sent_item['title_ar']}")
+                logger.info(f"Sent draft to admin ({admin_drafts_today + 1}/{MAX_ADMIN_DRAFTS_PER_DAY}): {sent_item['title_ar']}")
             except Exception as e:
                 logger.error(f"Failed to send draft to admin: {e}")
-        elif ADMIN_CHAT_ID and admin_drafts_today >= MAX_ADMIN_DRAFTS_PER_DAY:
-            logger.info(f"Admin daily draft cap reached ({admin_drafts_today}/{MAX_ADMIN_DRAFTS_PER_DAY}). Waiting for channel gap.")
         return
 
-    # Ready to publish to channel — do NOT pop from queue until Telegram send succeeds
-    item = queue[next_index]
-    full_caption = (
-        f"{item['icon']} <b>[{item['status']}] {item['title_ar']}</b>\n\n"
-        f"{item['post_body']}\n\n"
-        f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
-    )
-    ig_caption = (
-        f"{item['icon']} [{item['status']}] {item['title_ar']}\n\n"
-        f"{item['post_body']}\n\n"
-        f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
-    )
-    image_url = item.get("image_url")
+    # Iterate by unique item reference so popping never shifts remaining candidates.
+    candidates = [queue[i] for i in ordered_indices]
+    published_any = False
 
-    tg_published = False
-    try:
-        if image_url and len(full_caption) <= 1024:
-            await bot.send_photo(chat_id=TELEGRAM_CHANNEL_ID, photo=image_url, caption=full_caption, parse_mode="HTML")
-        elif image_url:
-            await bot.send_photo(chat_id=TELEGRAM_CHANNEL_ID, photo=image_url)
-            await bot.send_message(chat_id=TELEGRAM_CHANNEL_ID, text=full_caption, parse_mode="HTML")
-        else:
-            await bot.send_message(chat_id=TELEGRAM_CHANNEL_ID, text=full_caption, parse_mode="HTML")
-        tg_published = True
-    except Exception as e:
-        retries = item.get("retries", 0) + 1
-        item["retries"] = retries
-        if retries >= MAX_RETRIES:
-            item["queue_state"] = "failed"
-            logger.error(f"Telegram send failed permanently after {retries} retries for '{item['title_ar']}': {e}")
-        else:
-            logger.warning(f"Telegram send failed (retry {retries}/{MAX_RETRIES}) for '{item['title_ar']}': {e}")
-        save_queue(queue)
-        return
+    for item in candidates:
+        if item not in queue:
+            continue
 
-    # Remove from queue ONLY after Telegram confirmed success
-    queue.pop(next_index)
-    save_queue(queue)
+        image_url = item.get("image_url")
+        is_urgent = item.get("is_urgent", False)
 
-    tag = "🚨 URGENT" if is_urgent else "✅ Normal"
-    logger.info(f"{tag} Published to Telegram: {item['title_ar']} (Remaining: {len(queue)})")
+        if not image_url or not is_image_safe(image_url):
+            logger.warning(f"Skipping candidate (unsafe or missing image): {item['title_ar']}")
+            item["retries"] = item.get("retries", 0) + 1
+            if item["retries"] >= MAX_RETRIES:
+                item["queue_state"] = "rejected_image"
+            save_queue(queue)
+            continue
 
-    ig_published = False
-    if IG_USER_ID and IG_ACCESS_TOKEN and image_url:
+        full_caption = (
+            f"{item['icon']} <b>[{item['status']}] {item['title_ar']}</b>\n\n"
+            f"{item['post_body']}\n\n"
+            f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
+        )
+        ig_caption = (
+            f"{item['icon']} [{item['status']}] {item['title_ar']}\n\n"
+            f"{item['post_body']}\n\n"
+            f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
+        )
+
+        # Publish photo-only to Telegram; never fall back to text-only sendMessage.
+        tg_published = False
+        try:
+            if len(full_caption) <= 1024:
+                await bot.send_photo(
+                    chat_id=TELEGRAM_CHANNEL_ID,
+                    photo=image_url,
+                    caption=full_caption,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_photo(chat_id=TELEGRAM_CHANNEL_ID, photo=image_url)
+                await bot.send_message(
+                    chat_id=TELEGRAM_CHANNEL_ID,
+                    text=full_caption,
+                    parse_mode="HTML",
+                )
+            tg_published = True
+        except Exception as e:
+            retries = item.get("retries", 0) + 1
+            item["retries"] = retries
+            if retries >= MAX_RETRIES:
+                item["queue_state"] = "failed"
+                logger.error(f"Telegram photo failed permanently for '{item['title_ar']}': {e}")
+            else:
+                logger.warning(f"Telegram photo failed (retry {retries}/{MAX_RETRIES}) for '{item['title_ar']}': {e}")
+            save_queue(queue)
+            continue
+
+        if not (IG_USER_ID and IG_ACCESS_TOKEN):
+            logger.warning("IG_USER_ID or IG_ACCESS_TOKEN missing; skipping Instagram publish.")
+            continue
+
         ig_published = publish_to_instagram(image_url, ig_caption)
+        if not ig_published:
+            logger.warning(f"Instagram publish failed for '{item['title_ar']}', trying next candidate.")
+            item["ig_retries"] = item.get("ig_retries", 0) + 1
+            if item["ig_retries"] >= MAX_RETRIES:
+                item["queue_state"] = "ig_failed"
+            save_queue(queue)
+            continue
 
-    history.append({
-        "link": item["link"],
-        "title_en": item["title_en"],
-        "title_ar": item["title_ar"],
-        "status": item["status"],
-        "is_urgent": is_urgent,
-        "tg_published": tg_published,
-        "ig_published": ig_published,
-        "published_at": now.isoformat(),
-    })
-    save_history(history)
-    
+        queue.remove(item)
+        save_queue(queue)
+
+        tag = "🚨 URGENT" if is_urgent else "✅ Normal"
+        logger.info(f"{tag} Published to Telegram & Instagram: {item['title_ar']} (Remaining: {len(queue)})")
+
+        history.append({
+            "link": item["link"],
+            "title_en": item["title_en"],
+            "title_ar": item["title_ar"],
+            "status": item["status"],
+            "is_urgent": is_urgent,
+            "tg_published": tg_published,
+            "ig_published": ig_published,
+            "published_at": now.isoformat(),
+        })
+        save_history(history)
+        published_any = True
+        break
+
+    if not published_any:
+        logger.warning("No queued item could be published to both Telegram and Instagram in this cycle.")
+
+
 def main():
     logger.info("AniScoop Bot cycle started!")
-    logger.info(f"Check: {CHECK_INTERVAL_SECONDS // 60}m | Normal gap: {NORMAL_GAP_SECONDS // 60}m | Urgent gap: {URGENT_GAP_SECONDS // 60}m |Admin draft cap: {MAX_ADMIN_DRAFTS_PER_DAY}")
+    logger.info(
+        f"Check: {CHECK_INTERVAL_SECONDS // 60}m | Normal gap: {NORMAL_GAP_SECONDS // 60}m | "
+        f"Urgent gap: {URGENT_GAP_SECONDS // 60}m | Admin draft cap: {MAX_ADMIN_DRAFTS_PER_DAY}"
+    )
 
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
 
@@ -543,6 +658,7 @@ def main():
             except Exception as e:
                 logger.error(f"Cycle error: {e}")
             time.sleep(CHECK_INTERVAL_SECONDS)
+
 
 if __name__ == "__main__":
     main()
