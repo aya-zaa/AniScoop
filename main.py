@@ -369,6 +369,15 @@ async def process_queue():
     history = load_history()
     now = datetime.now()
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
+    MAX_POSTS_PER_DAY = 2  # الحد الأقصى للنشر التلقائي في اليوم
+
+    # حساب عدد المنشورات التي نُشرت اليوم في القناة
+    today_str = now.date().isoformat()
+    published_today = sum(
+        1 for h in history
+        if h.get("status") not in ("تخطي", "أُرسل للأدمن")
+        and h.get("published_at", "").startswith(today_str)
+    )
 
     # اختيار الخبر العاجل إن وُجد، وإلا أقدم خبر في الطابور
     urgent_index = next((i for i, item in enumerate(queue) if item.get("is_urgent", False)), None)
@@ -384,12 +393,19 @@ async def process_queue():
             break
 
     required_gap = URGENT_GAP_SECONDS if is_urgent else NORMAL_GAP_SECONDS
-    if last_published_at and (now - last_published_at).total_seconds() < required_gap:
-        remaining_min = int((required_gap - (now - last_published_at).total_seconds()) // 60)
-        label = "URGENT" if is_urgent else "normal"
-        print(f"⏳ Waiting {remaining_min}m before next {label} post (queue: {len(queue)} waiting).")
+    is_waiting_gap = last_published_at and (now - last_published_at).total_seconds() < required_gap
+    reached_daily_cap = published_today >= MAX_POSTS_PER_DAY
 
-        # إرسال مسودة للجدولة في الخاص (مرة واحدة لكل خبر) إذا لم يُرسَل من قبل
+    # إذا لم يحن الوقت بعد أو وصلنا للحد اليومي (خبرين في اليوم)
+    if reached_daily_cap or is_waiting_gap:
+        if reached_daily_cap:
+            print(f"🛑 Daily cap reached ({published_today}/{MAX_POSTS_PER_DAY}). Waiting until tomorrow.")
+        else:
+            remaining_min = int((required_gap - (now - last_published_at).total_seconds()) // 60)
+            label = "URGENT" if is_urgent else "normal"
+            print(f"⏳ Waiting {remaining_min}m before next {label} post (queue: {len(queue)} waiting).")
+
+        # إرسال مسودة للجدولة في الخاص وحذفها من الطابور حتى لا تُنشر تلقائياً
         if ADMIN_CHAT_ID and not next_item.get("sent_to_admin", False):
             draft_caption = (
                 f"📌 [مسودة للجدولة]\n\n"
@@ -405,9 +421,18 @@ async def process_queue():
                     if img_url:
                         await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url)
                     await bot.send_message(chat_id=ADMIN_CHAT_ID, text=draft_caption)
-                next_item["sent_to_admin"] = True
+
+                sent_item = queue.pop(next_index)
                 save_queue(queue)
-                print(f"📩 Sent draft to admin: {next_item['title_ar']}")
+                history.append({
+                    "link": sent_item["link"],
+                    "title_en": sent_item["title_en"],
+                    "title_ar": sent_item["title_ar"],
+                    "status": "أُرسل للأدمن",
+                    "published_at": now.isoformat(),
+                })
+                save_history(history)
+                print(f"📩 Sent draft to admin & removed from queue: {sent_item['title_ar']}")
             except Exception as e:
                 print(f"⚠️ Failed to send draft to admin: {e}")
         return
@@ -439,7 +464,7 @@ async def process_queue():
         await bot.send_message(chat_id=TELEGRAM_CHANNEL_ID, text=full_caption, parse_mode="HTML")
 
     tag = "🚨 URGENT" if is_urgent else "✅ Normal"
-    print(f"{tag} Published to Telegram: {item['title_ar']} (Remaining in queue: {len(queue)})")
+    print(f"{tag} Published to Telegram: {item['title_ar']} (Today: {published_today + 1}/{MAX_POSTS_PER_DAY} | Remaining in queue: {len(queue)})")
 
     if IG_USER_ID and IG_ACCESS_TOKEN and image_url:
         publish_to_instagram(image_url, ig_caption)
@@ -452,7 +477,7 @@ async def process_queue():
         "published_at": now.isoformat(),
     })
     save_history(history)
-
+    
 def main():
     print("🎌 AniScoop Bot cycle started!")
     print(f"⏱️ Normal gap: {NORMAL_GAP_SECONDS // 60} min | Urgent gap: {URGENT_GAP_SECONDS // 60} min")
