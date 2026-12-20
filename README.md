@@ -1,4 +1,4 @@
-````markdown
+
 # 🎌 AniScoop — Automated Anime News Bot
 
 **AniScoop** is a 24/7 automated anime news publishing bot that fetches, queues, and cross-posts updates to **Telegram** and **Instagram** with smart priority-based scheduling — running entirely in the cloud for free via **GitHub Actions**.
@@ -46,7 +46,6 @@
    git clone [https://github.com/aya-zaa/AniScoop.git](https://github.com/aya-zaa/AniScoop.git)
    cd AniScoop
    ```
-````
 
 2. **Install dependencies:**
 
