@@ -1,20 +1,5 @@
 [
   {
-    "link": "https://www.animenewsnetwork.com/news/2026-12-21/ryoichi-ikegami-launches-new-manga/.244873",
-    "title_en": "Ryōichi Ikegami Launches New Manga",
-    "title_ar": "رايو إيكغامي يطلق مانغا جديدة بعنوان Ryo! في مجلة Big Comic Superior",
-    "status": "رسمي",
-    "icon": "🔥",
-    "post_body": "أعلنت مجلة Big Comic Superior التابعة لشوجوكان عن العدد الأول لعام 2027 في 11 ديسمبر، حيث سيُطلق الرسام رايو إيكغامي مانغا جديدة تحمل اسم \"Ryo!\" ضمن احتفالات الذكرى الأربعين للمجلة في صيف 2027.\n\n• الفكرة: سيرة ذاتية للكاتب.\n• عدد النسخ المتداولة حاليًا: أكثر من 1.5 مليون نسخة.\n• الجوائز: فازت بجائزة شوجوكان في يناير 2024.\n• الترخيص: تم ترخيصها إلى Viz Media، وستُصدر المجلد الحادي عشر في 22 ديسمبر.\n\nتُذكر القناة أيضاً أن النسخة الأنيمية للمانغا عُرضت في أكتوبر 2024 على Crunchyroll لمدة فصلين، كما أُنتجت سلسلة دراما حية وعُرضت على TBS في يوليو 2023، وفيلم درامي حى صدر في فبراير 2025.",
-    "image_url": "https://www.animenewsnetwork.com/thumbnails/crop600x315gI2/cms/news.6/196210/trillion.jpg",
-    "is_urgent": false,
-    "queue_state": "pending",
-    "retries": 0,
-    "ig_retries": 0,
-    "source_excerpt": "The first 2027 issue for Shogakukan 's Big Comic Superior magazine announced on December 11 that Ryōichi Ikegami will launch a new manga titled Ryo! in the magazine as part of its 40th anniversary celebrations in summer 2027. The magazine appears to indicate the new title will be autobiographical.\nThe manga has more than 1.5 million copies in circulation. The manga won a Shogakukan Award in Januar",
-    "queued_at": "2026-12-21T20:01:38.603963"
-  },
-  {
     "link": "https://crunchyroll.com/news/latest/2026/12/21/pui-pui-molcar-fifth-anniversary-special-visual-teaser",
     "title_en": "Pui Pui Molcar Shares New Trailer and Visual for Fifth Anniversary Special",
     "title_ar": "إعلان خاص بالذكرى الخامسة لـ Pui Pui Molcar مع تريلر وملصق جديد",
@@ -28,5 +13,35 @@
     "ig_retries": 0,
     "source_excerpt": "Tomoki Misato returns to direct special airing on January 10",
     "queued_at": "2026-12-21T20:01:52.818639"
+  },
+  {
+    "link": "https://www.animenewsnetwork.com/news/2026-12-21/risingjoy-sockets-partner-to-create-lsquo-micro-anime-rsquo/.245058",
+    "title_en": "RisingJoy, Sockets Partner to Create &lsquo;Micro-Anime&rsquo;",
+    "title_ar": "RisingJoy و Sockets يعلنان عن شراكة لإنشاء \"ميكرو‑أنمي\"",
+    "status": "رسمي",
+    "icon": "🔥",
+    "post_body": "أعلنت شركة RisingJoy وشركة Sockets عن شراكة جديدة تهدف إلى إنشاء ما يُسمى بـ«الميكرو‑أنمي». سيتولى نظام إدارة البيانات (DMP) الخاص بـSockets تحديد المانجا والروايات الخفيفة التي يمكن تحويلها إلى أعمال أنيمية، وسيتم التعاون مع شركات إدارة الحقوق والناشرين لإنتاج هذه التعديلات.\n\n• الهدف إطلاق العناوين الأولى على الصعيد الدولي في عام 2027.\n• ستُستخدم البيانات لتخصيص حملات التسويق حسب تفضيلات الجمهور في كل دولة.\n• ستستكشف الشركتان وضع منتجات دولي، وترويج للمنتجات القائمة على الملكية الفكرية، والاستثمار المشترك في بعض الإنتاجات.\n\nصرّح كوجي أورابي، رئيس Sockets، أن المنصات اليابانية للـstreaming تعتمد على بياناتهم لمطابقة المحتوى مع المشاهدين. وأضافت كاساندرا يانغ، الرئيسة التنفيذية لـRisingJoy، أن الأنيميه القصيرة تسمح بدخول سريع للسوق، مشيرة إلى خطة الشركة لإنتاج 30 عنوانًا عموديًا باستخدام الذكاء الاصطناعي بحلول مارس 2027. تُوزّع RisingJoy محتواها على أكثر من 60 منصة في 40 سوقًا، وخدمة RJOY متاحة في الولايات المتحدة واليابان وجنوب شرق آسيا.",
+    "image_url": "https://www.animenewsnetwork.com/thumbnails/crop600x315g0G/herald/204101/sockets.png.jpg",
+    "is_urgent": false,
+    "queue_state": "pending",
+    "retries": 0,
+    "ig_retries": 0,
+    "source_excerpt": "The companies will use Sockets' entertainment data management platform (DMP) to identify manga and light novels to adapt, and will work with rights management companies and publishers to produce the adaptations. Sockets' data will also help tailor marketing campaigns to audience preferences in each target country. The companies are currently pitching to publishers, and they aim to release the firs",
+    "queued_at": "2026-12-21T23:01:33.243120"
+  },
+  {
+    "link": "https://www.animenewsnetwork.com/news/2026-12-21/kadokawa-partners-with-mantra-for-manga-ai-translation-tool/.245101",
+    "title_en": "Kadokawa Partners with Mantra for Manga AI Translation Tool",
+    "title_ar": "كادوكاوا تتعاون مع مانترا لإطلاق أداة ترجمة AI للمانجا",
+    "status": "رسمي",
+    "icon": "🔥",
+    "post_body": "أعلنت كادوكاوا عن شراكة مع شركة تطوير الذكاء الاصطناعي مانترا لإنشاء أداة ترجمة AI مخصصة لمستخدمي اللغة الإنجليزية على موقع KadoComi. \n\n• تم إطلاق نسخة تجريبية مجانية في 9 ديسمبر، وتسمح بوضع النص الإنجليزي فوق الفقاعات أو عرضه أسفل الشاشة كترجمات. \n• الأداة تعتمد على محرك مانترا مع مساهمة المترجمين والمحررين. \n• الشركة الآن تتلقى ملاحظات المستخدمين حول النسخة التجريبية. \n\nتجدر الإشارة إلى أن شوجوكان أطلقت تطبيق \"نوفولوس\" للضوء والروايات المانجا في الولايات المتحدة وكندا في يناير 2025، ويستخدم نفس نظام الترجمة AI من مانترا. كما أطلقت كادوكاوا علامة \"كادوكوا وورلد مانجا\" في 31 أكتوبر لتقديم الفصول الأولى والحديثة من سلاسل مختارة مجانًا باللغة الإنجليزية.",
+    "image_url": "https://www.animenewsnetwork.com/thumbnails/crop600x315gIP/cms/news.10/245101/59295-59-ad7c44ef2310d60bb51c833129f8ee99-1049x679.jpg",
+    "is_urgent": false,
+    "queue_state": "pending",
+    "retries": 0,
+    "ig_retries": 0,
+    "source_excerpt": "Kadokawa announced on Saturday that it is partnering with AI development company Mantra to create an AI-powered translation tool for English users on its KadoComi website. A free experimental version of the service launched on December 9. The service uses the Mantra Engine to add English AI translations of manga pages, although the company notes that translators and editors also contributed to the",
+    "queued_at": "2026-12-21T23:01:44.653870"
   }
 ]
