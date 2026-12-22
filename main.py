@@ -49,8 +49,8 @@ ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 
 # Scheduling and retry constants.
 CHECK_INTERVAL_SECONDS = 600
-NORMAL_GAP_SECONDS = 5400
-URGENT_GAP_SECONDS = 180
+NORMAL_GAP_SECONDS = 0       # كان 5400 (بدّله مؤقتاً لـ 0 أو 60 للتجربة)
+URGENT_GAP_SECONDS = 0       # اختياري: كان 180
 MAX_ADMIN_DRAFTS_PER_DAY = 2
 MAX_RETRIES = 3
 FEED_SCAN_LIMIT = 10
