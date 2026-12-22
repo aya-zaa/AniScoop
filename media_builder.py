@@ -204,11 +204,33 @@ def _inject_payload_into_preview(
 
     style_fix = """
     <style>
+      .top-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+      }
       .logo {
         object-fit: contain;
-        max-height: 72px;
+        height: 132px;
+        max-height: 140px;
         width: auto;
+        max-width: 360px;
         display: block;
+        filter: none;
+      }
+      .cover-bg {
+        filter: none !important;
+        opacity: 1 !important;
+      }
+      .cover-overlay {
+        backdrop-filter: none !important;
+        background: linear-gradient(
+          to top,
+          rgba(10, 12, 18, 0.92) 0%,
+          rgba(10, 12, 18, 0.45) 55%,
+          rgba(10, 12, 18, 0.25) 100%
+        );
       }
       .raw-box {
         width: 100%;
