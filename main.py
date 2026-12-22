@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 from telegram import Bot, InputMediaPhoto
 from dotenv import load_dotenv
 from groq import Groq
-
+from typing import Any
 from media_builder import (
     BASE_DIR,
     export_slides_png,
