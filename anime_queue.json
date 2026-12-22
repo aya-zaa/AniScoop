@@ -65,10 +65,17 @@
     "hype_score": 6,
     "queue_state": "pending",
     "retries": 2,
-    "ig_retries": 0,
-    "tg_published": false,
-    "tg_published_at": null,
+    "ig_retries": 1,
+    "tg_published": true,
+    "tg_published_at": "2026-12-22T23:19:08.968391",
     "source_excerpt": "The staff for Aikatsu Stars! Hoshiboshi no Progress (The Progress of the Stars), the film celebrating the 10th anniversary of the Aikatsu Stars! anime, revealed on Tuesday the new character Spica, voiced by Anna Nagase .\nThe film will open in Japan on January 22.\nThe tagline of the film is, \"Our (rainbow-colored) dream isn't over yet.\"\nThe film begins just before the graduation of Yume and the oth",
-    "queued_at": "2026-12-22T22:54:31.802138"
+    "queued_at": "2026-12-22T22:54:31.802138",
+    "image_verified": true,
+    "media_mode": "carousel",
+    "exported_slides": [
+      "/home/runner/work/AniScoop/AniScoop/out_slides/item_763408/01_cover.png",
+      "/home/runner/work/AniScoop/AniScoop/out_slides/item_763408/02_raw.png"
+    ],
+    "last_ig_error": "carousel children incomplete (message=Only photo or video can be accepted as media type. | code=9004 | subcode=2207052 | fbtrace_id=AKwY9S5dJaEW-O_0sauZayv)"
   }
 ]
