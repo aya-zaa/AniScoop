@@ -10,7 +10,7 @@
     "is_urgent": false,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "source_excerpt": "The horror manga's story centers on a mysterious duo with unknown ages, and how they unravel puzzling mysteries with their sharp wits.\nShinya launched the series in Shueisha 's Ultra Jump magazine in November 2025. Shueisha shipped the second compiled book volume on October 19.\nShinya's Void: No. Nine ( 9-ban me no Utsuro ) manga had been canceled in February, and its fourth and final volume shipp",
     "queued_at": "2026-12-22T03:00:54.583666"
   },
@@ -25,7 +25,7 @@
     "is_urgent": false,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "source_excerpt": "The official X/Twitter account for Kuzushiro 's The Moon on a Rainy Night and Egao no Taenai Shokuba Desu manga announced on Saturday that both manga will go on hiatus due to Kuzushiro 's health issues. Both manga are planned to return in February.\nKodansha USA licensed The Moon on a Rainy Night ( Amayo no Tsuki ) manga, and it describes the story:\nKuzushiro launched the manga on Kodansha 's Comic",
     "queued_at": "2026-12-22T03:01:05.919697"
   },
@@ -40,7 +40,7 @@
     "is_urgent": false,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "source_excerpt": "The special January 2027 issue of Shueisha 's Ultra Jump magazine published the final chapter of writer Madoka Kashihara and artist Roku Tachibana 's Gekkan Trilemma ( Monthly Trilemma ) on Friday. The fourth and final compiled book volume ships on February 18.\nThe story follows rookie manga editor Yamanoi at the fictional Monthly Trilemma magazine. As the magazine approaches cancellation, a legen",
     "queued_at": "2026-12-22T03:01:16.924497"
   },
@@ -55,7 +55,7 @@
     "is_urgent": false,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "source_excerpt": "TV Asahi announced the television anime adaptation of A-jin, DOYOSAY , and Lemon Frog 's Not Your Typical Reincarnation Story webcomic with a teaser visual, and also announced the anime's main staff members, on Tuesday.\nThe webcomic adaptation's artist A-jin drew an illustration to celebrate the announcement:\nLove and fate. Nothing goes according to plan!\nAfter hitting rock bottom, office worker Y",
     "queued_at": "2026-12-22T11:01:02.352783"
   },
@@ -70,8 +70,23 @@
     "is_urgent": false,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "source_excerpt": "The series follows a young delivery worker roped into the fight against ghouls",
     "queued_at": "2026-12-22T11:01:13.672345"
+  },
+  {
+    "link": "https://www.animenewsnetwork.com/interview/2026-12-22/diving-back-into-made-in-abyss-with-director-masayuki-kojima-composer-kevin-penkin/.244326",
+    "title_en": "Diving Back into Made in Abyss with Director Masayuki Kojima, Composer Kevin Penkin",
+    "title_ar": "حوار حصري مع مخرّج ومؤلف موسيقى فيلم «ماد إن أبيس: لغز الاستيقاظ»",
+    "status": "رسمي",
+    "icon": "🔥",
+    "post_body": "تم الإعلان عن الفيلم الجديد لسلسلة «ماد إن أبيس» بعنوان **Awakening Mystery**، وهو الجزء السينمائي الأحدث من تكملة المانجا من تأليف أكيهتو تسوكوشي.\n\n• الإنتاج من استوديو **Kinema Citrus**.\n• المقابلة مع المخرّج **ماسايكي كوجيما** والملحن **كيفن بنكن**.\n• يستعد الفيلم للإصدار باللغة الإنجليزية في الولايات المتحدة، احتفالاً بالذكرى العاشرة للمسلسل.\n• كوجيما يشدد على أهمية الخلفيات لتصوير عالم الهاوية، بينما يسلط بنكن الضوء على دور الموسيقى، مستذكراً أغنية «نهر تحت الأرض» من الحلقة الأولى.\n\nالمشاهدون سيستمتعون بمغامرات ريكو، ريج، ناناشي وفابوتا في هذا العمل الجديد.",
+    "image_url": "https://www.animenewsnetwork.com/thumbnails/crop600x315gFR/cms/interview/244326/3.jpg",
+    "is_urgent": false,
+    "queue_state": "pending",
+    "retries": 0,
+    "ig_retries": 1,
+    "source_excerpt": "Made in Abyss: Awakening Mystery is the latest theatrical installment of the adaptation of Akihito Tsukushi 's manga by animation studio Kinema ci trus. Ahead of the movie's English-language release in the United States, ANN sat down with the director of the film, Masayuki Kojima , and the composer of the film's soundtrack, Kevin Penkin , to discuss the journey towards the anime's tenth anniversar",
+    "queued_at": "2026-12-22T15:01:09.086166"
   }
 ]
