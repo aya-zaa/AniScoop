@@ -185,14 +185,54 @@ def build_carousel_payload(news: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     raise ValueError("لا توجد صورة خام صالحة والخبر ليس عاجلاً ولا لأنمي مشهور.")
 
 
-def _inject_payload_into_preview(html_template: str, slides: list[dict[str, Any]], mode: str) -> str:
-    payload_json = json.dumps({"slides": slides, "mode": mode}, ensure_ascii=False)
+def _inject_payload_into_preview(
+    html_template: str,
+    slides: list[dict[str, Any]],
+    mode: str,
+    base_dir: Path | None = None,
+) -> str:
+    root_dir = Path(base_dir) if base_dir else BASE_DIR
+    base_href = root_dir.as_uri().rstrip("/") + "/"
+    logo_uri = (root_dir / "assets" / "pictures" / "aniscoop_noB.png").as_uri()
+    payload_json = json.dumps({"slides": slides, "mode": mode, "logo_uri": logo_uri}, ensure_ascii=False)
+
+    base_tag = f'<base href="{base_href}">'
+    if "<head>" in html_template and "<base " not in html_template:
+        html_template = html_template.replace("<head>", f"<head>\n    {base_tag}", 1)
+    elif "<head " in html_template and "<base " not in html_template:
+        html_template = re.sub(r"(<head[^>]*>)", rf"\1\n    {base_tag}", html_template, count=1)
+
+    style_fix = """
+    <style>
+      .logo {
+        object-fit: contain;
+        max-height: 72px;
+        width: auto;
+        display: block;
+      }
+      .raw-box {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #0b0d12;
+      }
+      .raw-box img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        display: block;
+      }
+    </style>
+    """
     script = f"""
+    {style_fix}
     <script>
       window.addEventListener('DOMContentLoaded', () => {{
         const exportData = {payload_json};
         const slides = exportData.slides || [];
-        const cover = slides[0] || {{}};
+        const logoSrc = exportData.logo_uri || './assets/pictures/aniscoop_noB.png';
         const grid = document.getElementById('grid');
         const controls = document.getElementById('controls');
         if (controls) controls.style.display = 'none';
@@ -204,7 +244,7 @@ def _inject_payload_into_preview(html_template: str, slides: list[dict[str, Any]
               <div class="slide-wrap">
                 <div class="slide" data-kind="raw">
                   <div class="raw-box">
-                    <img src="${{s.image}}" alt="Raw" />
+                    <img src="${{s.image}}" alt="Raw" onerror="this.style.display='none'" />
                   </div>
                 </div>
               </div>
@@ -219,7 +259,7 @@ def _inject_payload_into_preview(html_template: str, slides: list[dict[str, Any]
                 <div class="cover-bg" style="${{bgStyle}}"></div>
                 <div class="cover-overlay">
                   <div class="top-bar">
-                    <img class="logo" src="./assets/pictures/aniscoop_noB.png" alt="AniScoop" />
+                    <img class="logo" src="${{logoSrc}}" alt="AniScoop" onerror="this.style.display='none'" />
                     <div class="badge" style="background:${{s.accent || '#e11d48'}}">${{s.badge || ''}}</div>
                   </div>
                   <div>
@@ -259,7 +299,7 @@ def export_slides_png(
 
     slides, mode = build_carousel_payload(news)
     html_template = template_file.read_text(encoding="utf-8")
-    rendered_html = _inject_payload_into_preview(html_template, slides, mode)
+    rendered_html = _inject_payload_into_preview(html_template, slides, mode, base_dir=BASE_DIR)
 
     temp_html = target_dir / "_render_temp.html"
     temp_html.write_text(rendered_html, encoding="utf-8")
@@ -268,8 +308,8 @@ def export_slides_png(
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
-            page = browser.new_page(viewport={"width": 1280, "height": 1280})
-            page.goto(temp_html.as_uri(), wait_until="domcontentloaded", timeout=30000)
+            page = browser.new_page(viewport={"width": 1280, "height": 1280}, device_scale_factor=1)
+            page.goto(temp_html.as_uri(), wait_until="networkidle", timeout=30000)
             page.wait_for_timeout(1200)
 
             locators = page.locator(".slide")

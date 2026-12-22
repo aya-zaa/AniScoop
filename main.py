@@ -405,10 +405,48 @@ def _wait_ig_container_ready(creation_id: str, timeout_s: int = 30):
     return True
 
 
+def _format_ig_error(payload: Any) -> str:
+    if isinstance(payload, dict):
+        err = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+        msg = err.get("message") or str(payload)
+        code = err.get("code")
+        subcode = err.get("error_subcode")
+        trace = err.get("fbtrace_id")
+        parts = [f"message={msg}"]
+        if code is not None:
+            parts.append(f"code={code}")
+        if subcode is not None:
+            parts.append(f"subcode={subcode}")
+        if trace:
+            parts.append(f"fbtrace_id={trace}")
+        return " | ".join(parts)
+    return str(payload)
+
+
+def _is_ig_access_blocked(reason: str) -> bool:
+    low = reason.lower()
+    return "api access blocked" in low or "5258005" in low
+
+
+async def _notify_admin_ig_error(bot: Bot, title_ar: str, reason: str):
+    if not ADMIN_CHAT_ID:
+        return
+    msg = (
+        "⚠️ تنبيه إنستغرام (AniScoop)\n\n"
+        f"الخبر: {title_ar}\n"
+        f"السبب: {reason}\n"
+        "ملاحظة: تم النشر على تيليغرام، وإذا كان السبب حظر وصول API من Meta فلا يفيد تكرار المحاولة في نفس الدورة."
+    )
+    try:
+        await bot.send_message(chat_id=ADMIN_CHAT_ID, text=msg)
+    except Exception as e:
+        logger.warning(f"Failed to send IG error alert to admin: {e}")
+
+
 # ---------- Instagram Publisher (Single & Carousel) ----------
 def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str | None, caption: str, max_attempts=2):
     if not (IG_USER_ID and IG_ACCESS_TOKEN):
-        return False
+        return False, "IG_USER_ID or IG_ACCESS_TOKEN missing", False
 
     urls: list[str] = []
     for p in slide_paths:
@@ -420,8 +458,12 @@ def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str
         urls = [fallback_image_url]
 
     if not urls:
-        logger.warning("Instagram skipped: no public URLs available for exported PNG slides (set PUBLIC_MEDIA_BASE_URL).")
-        return False
+        reason = "no public URLs available for exported PNG slides (set PUBLIC_MEDIA_BASE_URL)"
+        logger.warning(f"Instagram skipped: {reason}.")
+        return False, reason, False
+
+    last_reason = "unknown error"
+    blocked = False
 
     for attempt in range(1, max_attempts + 1):
         try:
@@ -439,7 +481,11 @@ def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str
                 ).json()
                 creation_id = r1.get("id")
                 if not creation_id:
-                    logger.warning(f"Instagram single container failed (attempt {attempt}/{max_attempts}): {r1}")
+                    last_reason = _format_ig_error(r1)
+                    blocked = _is_ig_access_blocked(last_reason)
+                    logger.warning(f"Instagram single container failed (attempt {attempt}/{max_attempts}): {last_reason}")
+                    if blocked:
+                        break
                     continue
                 _wait_ig_container_ready(creation_id)
             else:
@@ -456,13 +502,19 @@ def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str
                     ).json()
                     cid = rc.get("id")
                     if not cid:
-                        logger.warning(f"Instagram carousel child failed: {rc}")
+                        last_reason = _format_ig_error(rc)
+                        blocked = _is_ig_access_blocked(last_reason)
+                        logger.warning(f"Instagram carousel child failed: {last_reason}")
                         children_ids = []
                         break
                     _wait_ig_container_ready(cid)
                     children_ids.append(cid)
 
+                if blocked:
+                    break
+
                 if len(children_ids) < 2:
+                    last_reason = f"carousel children incomplete ({last_reason})"
                     logger.warning(f"Instagram carousel children incomplete (attempt {attempt}/{max_attempts})")
                     continue
 
@@ -478,7 +530,11 @@ def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str
                 ).json()
                 creation_id = r1.get("id")
                 if not creation_id:
-                    logger.warning(f"Instagram carousel container failed (attempt {attempt}/{max_attempts}): {r1}")
+                    last_reason = _format_ig_error(r1)
+                    blocked = _is_ig_access_blocked(last_reason)
+                    logger.warning(f"Instagram carousel container failed (attempt {attempt}/{max_attempts}): {last_reason}")
+                    if blocked:
+                        break
                     continue
                 _wait_ig_container_ready(creation_id)
 
@@ -490,13 +546,18 @@ def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str
             ).json()
             if "id" in r2:
                 logger.info(f"Published to Instagram ({len(urls)} slide(s))! ID: {r2['id']}")
-                return True
-            logger.warning(f"Instagram publish failed (attempt {attempt}/{max_attempts}): {r2}")
+                return True, "", False
+            last_reason = _format_ig_error(r2)
+            blocked = _is_ig_access_blocked(last_reason)
+            logger.warning(f"Instagram publish failed (attempt {attempt}/{max_attempts}): {last_reason}")
+            if blocked:
+                break
         except Exception as e:
+            last_reason = str(e)
             logger.warning(f"Instagram error (attempt {attempt}/{max_attempts}): {e}")
         time.sleep(2)
 
-    return False
+    return False, last_reason, blocked
 
 
 # ---------- Step 1: Collect & Queue New News (Oldest -> Newest) ----------
@@ -614,7 +675,7 @@ def collect_news_to_queue():
 
 
 # ---------- Step 2: Publish Next Due Item from Queue ----------
-def _finalize_item(queue, history, item, ig_published, published_at, mode="carousel"):
+def _finalize_item(queue, history, item, ig_published, published_at, mode="carousel", ig_error=""):
     if item in queue:
         queue.remove(item)
     history.append({
@@ -627,6 +688,7 @@ def _finalize_item(queue, history, item, ig_published, published_at, mode="carou
         "media_mode": mode,
         "tg_published": True,
         "ig_published": bool(ig_published),
+        "ig_error": ig_error,
         "published_at": published_at,
     })
     save_queue(queue)
@@ -709,7 +771,7 @@ async def process_queue():
         pub_ts = item.get("tg_published_at") or now.isoformat()
         if not (IG_USER_ID and IG_ACCESS_TOKEN):
             logger.warning("IG_USER_ID or IG_ACCESS_TOKEN missing; finalizing item as Telegram-only.")
-            _finalize_item(queue, history, item, False, pub_ts, mode=item.get("media_mode", "carousel"))
+            _finalize_item(queue, history, item, False, pub_ts, mode=item.get("media_mode", "carousel"), ig_error="missing credentials")
             continue
 
         ig_caption = (
@@ -718,14 +780,17 @@ async def process_queue():
             f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
         )
         saved_slides = [Path(p) for p in item.get("exported_slides", []) if Path(p).is_file()]
-        if publish_to_instagram_slides(saved_slides, item.get("image_url"), ig_caption):
+        ig_ok, ig_err, blocked = publish_to_instagram_slides(saved_slides, item.get("image_url"), ig_caption)
+        if ig_ok:
             _finalize_item(queue, history, item, True, pub_ts, mode=item.get("media_mode", "carousel"))
             logger.info(f"Instagram retry succeeded: {item['title_ar']}")
         else:
+            await _notify_admin_ig_error(bot, item["title_ar"], ig_err)
             item["ig_retries"] = item.get("ig_retries", 0) + 1
-            if item["ig_retries"] >= MAX_RETRIES:
-                _finalize_item(queue, history, item, False, pub_ts, mode=item.get("media_mode", "carousel"))
-                logger.warning(f"Instagram failed permanently after {MAX_RETRIES} retries: {item['title_ar']}")
+            item["last_ig_error"] = ig_err
+            if blocked or item["ig_retries"] >= MAX_RETRIES:
+                _finalize_item(queue, history, item, False, pub_ts, mode=item.get("media_mode", "carousel"), ig_error=ig_err)
+                logger.warning(f"Instagram finalized as failed ({ig_err}): {item['title_ar']}")
             else:
                 save_queue(queue)
                 logger.warning(f"Instagram retry failed ({item['ig_retries']}/{MAX_RETRIES}): {item['title_ar']}")
@@ -894,15 +959,17 @@ async def process_queue():
 
         if not (IG_USER_ID and IG_ACCESS_TOKEN):
             logger.warning("IG_USER_ID or IG_ACCESS_TOKEN missing; finalizing as Telegram-only.")
-            _finalize_item(queue, history, item, False, item["tg_published_at"], mode=mode)
+            _finalize_item(queue, history, item, False, item["tg_published_at"], mode=mode, ig_error="missing credentials")
             break
 
-        ig_published = publish_to_instagram_slides(slide_paths, image_url, plain_caption)
+        ig_published, ig_err, blocked = publish_to_instagram_slides(slide_paths, image_url, plain_caption)
         if not ig_published:
+            await _notify_admin_ig_error(bot, item["title_ar"], ig_err)
             item["ig_retries"] = item.get("ig_retries", 0) + 1
-            if item["ig_retries"] >= MAX_RETRIES:
-                _finalize_item(queue, history, item, False, item["tg_published_at"], mode=mode)
-                logger.warning(f"Instagram failed permanently for '{item['title_ar']}'.")
+            item["last_ig_error"] = ig_err
+            if blocked or item["ig_retries"] >= MAX_RETRIES:
+                _finalize_item(queue, history, item, False, item["tg_published_at"], mode=mode, ig_error=ig_err)
+                logger.warning(f"Instagram finalized as failed ({ig_err}) for '{item['title_ar']}'.")
             else:
                 save_queue(queue)
                 logger.warning(
