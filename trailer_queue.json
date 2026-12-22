@@ -124,7 +124,7 @@
     "sub_lang": "en",
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 1,
+    "ig_retries": 2,
     "ig_native_failed": false,
     "tg_message_id": 62,
     "tg_link": "https://t.me/AniScoop_new/62",
