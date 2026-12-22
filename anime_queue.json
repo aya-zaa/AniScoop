@@ -83,11 +83,16 @@
     "hype_score": 6,
     "queue_state": "pending",
     "retries": 2,
-    "ig_retries": 0,
-    "tg_published": false,
-    "tg_published_at": null,
+    "ig_retries": 1,
+    "tg_published": true,
+    "tg_published_at": "2026-12-22T21:58:20.378623",
     "source_excerpt": "The debut issue of Kodansha and department store company PARCO's new collaborative magazine On the Corner revealed on Tuesday that Inio Asano and Yoshikazu Yasuhiko will both launch new manga in the magazine's next issue on March 23. The magazine also notes that manga creator Kōji Kumeta will \"appear\" in the next issue, but it does not specify whether he will draw a new manga.\nAsano launched the D",
-    "queued_at": "2026-12-22T21:36:08.611256"
+    "queued_at": "2026-12-22T21:36:08.611256",
+    "media_mode": "carousel",
+    "exported_slides": [
+      "/home/runner/work/AniScoop/AniScoop/out_slides/item_113341/01_cover.png",
+      "/home/runner/work/AniScoop/AniScoop/out_slides/item_113341/02_raw.png"
+    ]
   },
   {
     "link": "https://crunchyroll.com/news/latest/2026/12/22/chitose-is-in-the-ramune-bottle-anime-kiseki-cover-song-video",
