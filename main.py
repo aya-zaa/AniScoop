@@ -847,7 +847,11 @@ async def process_queue():
         item_out_dir = SLIDES_WORK_DIR / f"item_{abs(hash(item['link'])) % 1000000}"
 
         try:
-            slide_paths, mode = export_slides_png(slide_payload, out_dir=item_out_dir)
+            slide_paths, mode = await asyncio.to_thread(
+                export_slides_png,
+                slide_payload,
+                out_dir=item_out_dir,
+            )
         except Exception as e:
             retries = item.get("retries", 0) + 1
             item["retries"] = retries
