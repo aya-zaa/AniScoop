@@ -48,7 +48,10 @@ jobs:
 
       - name: Install dependencies
         id: deps
-        run: pip install -r requirements.txt -r requirements-trailers.txt
+        run: |
+          pip install -r requirements.txt -r requirements-trailers.txt
+          pip install playwright
+          playwright install chromium --with-deps
 
       - name: Write YouTube cookies (optional)
         env:
@@ -69,7 +72,9 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_API_VERSION: "v27.0"
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PUBLIC_MEDIA_BASE_URL: "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}"
         run: python main.py
 
       - name: Run AniScoop Trailers
@@ -78,7 +83,6 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          TELEGRAM_CHANNEL_USERNAME: ${{ secrets.TELEGRAM_CHANNEL_USERNAME }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
@@ -95,13 +99,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Save history and queue back to repo
+      - name: Save history, queue, and slides back to repo
         if: ${{ always() && inputs.dry_run != true }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for f in anime_history.json anime_queue.json trailer_queue.json trailer_history.json; do
-            [ -f "$f" ] && git add "$f"
+          for f in anime_history.json anime_queue.json trailer_queue.json trailer_history.json out_slides; do
+            [ -e "$f" ] && git add "$f"
           done
           if git diff --staged --quiet; then
             echo "No state changes."

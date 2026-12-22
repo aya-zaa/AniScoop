@@ -4,3 +4,4 @@ python-telegram-bot
 python-dotenv
 groq
 beautifulsoup4
+playwright>=1.48.0

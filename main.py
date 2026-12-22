@@ -1,16 +1,25 @@
 import os
 import json
 import time
+import html
 import asyncio
 import base64
 import logging
+from pathlib import Path
 from datetime import datetime
 import feedparser
 import requests
 from bs4 import BeautifulSoup
-from telegram import Bot
+from telegram import Bot, InputMediaPhoto
 from dotenv import load_dotenv
 from groq import Groq
+
+from media_builder import (
+    BASE_DIR,
+    export_slides_png,
+    is_high_priority_news,
+    is_valid_image,
+)
 
 # Configure structured logging for CLI and GitHub Actions output.
 logging.basicConfig(
@@ -28,9 +37,13 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # Optional Instagram Graph API credentials.
 IG_USER_ID = os.getenv("IG_USER_ID")
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN")
+IG_API_VERSION = os.getenv("IG_API_VERSION", "v27.0")
+# Optional public base URL if you host exported PNGs (e.g. https://raw.githubusercontent.com/<user>/<repo>/<branch>)
+PUBLIC_MEDIA_BASE_URL = os.getenv("PUBLIC_MEDIA_BASE_URL", "").rstrip("/")
 
 HISTORY_FILE = "anime_history.json"
 QUEUE_FILE = "anime_queue.json"
+SLIDES_WORK_DIR = BASE_DIR / "out_slides"
 
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 
@@ -40,6 +53,8 @@ NORMAL_GAP_SECONDS = 5400
 URGENT_GAP_SECONDS = 180
 MAX_ADMIN_DRAFTS_PER_DAY = 2
 MAX_RETRIES = 3
+FEED_SCAN_LIMIT = 10
+MIN_HYPE_SCORE = int(os.getenv("MIN_HYPE_SCORE", "4"))
 
 client = Groq(api_key=GROQ_API_KEY)
 
@@ -71,8 +86,10 @@ def load_json(path, default):
 
 
 def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
 def load_history():
@@ -89,6 +106,14 @@ def load_queue():
 
 def save_queue(queue):
     save_json(QUEUE_FILE, queue)
+
+
+def _extract_json_object(raw):
+    start = raw.find("{")
+    end = raw.rfind("}") + 1
+    if start < 0 or end <= start:
+        raise ValueError("No JSON object found in model output")
+    return json.loads(raw[start:end])
 
 
 # ---------- Image Extraction & Safety Check ----------
@@ -250,10 +275,7 @@ def is_image_safe(image_url):
             ],
             max_tokens=150,
         )
-        raw = response.choices[0].message.content.strip()
-        start = raw.find("{")
-        end = raw.rfind("}") + 1
-        result = json.loads(raw[start:end])
+        result = _extract_json_object(response.choices[0].message.content.strip())
         is_safe = bool(result.get("safe", False))
         if not is_safe:
             logger.info("Image rejected by safety filter (suggestive/NSFW detected).")
@@ -266,30 +288,36 @@ def is_image_safe(image_url):
 # ---------- AI News Analysis & Arabic Post Generation ----------
 def analyze_and_write_post(title, summary, recent_history):
     recent_titles = "\n".join(
-        [f"- [{h.get('status', '')}] {h.get('title_en', h.get('title_ar', ''))}" for h in recent_history[-15:]]
+        [f"- [{h.get('status', '')}] {h.get('title_en', h.get('title_ar', ''))}" for h in recent_history[-25:]]
     )
 
     prompt = f"""
 You are a professional anime news editor for an Arabic Telegram and Instagram channel called AniScoop.
-Analyze the English news article below, compare it against recently published news, and return ONLY a valid JSON object matching this exact schema:
+Analyze the English news article below, compare it against recently published news, rate its mainstream popularity, and return ONLY a valid JSON object matching this exact schema:
 
 {{
   "should_publish": true or false,
   "is_update": true or false,
   "is_urgent": true or false,
+  "hype_score": 1 to 10 integer,
   "status": "رسمي" or "إشاعة / غير رسمي" or "تأكيد / تحديث",
-  "title_ar": "Catchy, concise Arabic title",
-  "post_text": "Well-formatted Arabic post body (80 to 130 words) divided into short paragraphs separated by blank lines (\\n\\n). You may use brief bullet points with '• ' for key facts (cast, date, studio, song/band). No URLs."
+  "title_ar": "Catchy, concise Arabic title. Keep official anime names clean.",
+  "post_text": "Well-formatted Arabic post (60 to 110 words) modeled after top anime news pages: 1 short hook sentence, then 2 to 4 crisp bullet points with '• ' for confirmed facts (release date, studio, cast, song, platform), separated by blank lines (\\n\\n), ending with 1 short Arabic engagement question. No URLs."
 }}
 
 STRICT RULES:
 1. NEVER write placeholders like "(اسم الفرقة إذا متوفر)", "[insert]", "TBD", or mention missing info. If a detail is NOT in the provided text, OMIT it completely.
 2. Only state facts directly present in the article text below. Do NOT invent dates, studios, cast members, or events.
-3. If the article is an ad, merchandise promo, minor review, or duplicate with NO new facts: set should_publish = false.
+3. Set should_publish = false for: ads, merchandise promos, minor reviews, duplicates with NO new facts, or purely local/regional TV broadcast/dub promos (like French/European local airtimes) unless it is a huge global event.
 4. If the article mentions an anime from the recent list WITH new info: set should_publish = true, is_update = true, and status = "تأكيد / تحديث".
-5. Set "is_urgent" to true ONLY for major breaking news (major season announcement, sudden delay/cancellation, blockbuster trailer/release date). Otherwise false.
-6. If it is a leak/unconfirmed rumor: set status = "إشاعة / غير رسمي". If official: set status = "رسمي".
-7. ALWAYS write "title_ar" and "post_text" in Arabic.
+5. Set "is_urgent" to true ONLY for major breaking news (major season/film announcement, sudden delay/cancellation, blockbuster trailer/release date). Otherwise false.
+6. hype_score (integer 1 to 10):
+   - 9 to 10: massive global franchises/sequels/movies (top mainstream hits, major Jump Festa announcements)
+   - 6 to 8: popular seasonal anime, notable manga adaptations, major studios
+   - 4 to 5: standard seasonal anime news worth sharing
+   - 1 to 3: obscure/minor updates, very small cast/merch notices, or regional-only promos
+7. If it is a leak/unconfirmed rumor: set status = "إشاعة / غير رسمي". If official: set status = "رسمي".
+8. ALWAYS write "title_ar" and "post_text" in Arabic.
 
 Recently published news:
 {recent_titles if recent_titles else "No previous news yet."}
@@ -308,10 +336,7 @@ Content: {summary}
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=2000,
             )
-            raw_text = response.choices[0].message.content.strip()
-            start = raw_text.find("{")
-            end = raw_text.rfind("}") + 1
-            return json.loads(raw_text[start:end])
+            return _extract_json_object(response.choices[0].message.content.strip())
         except Exception as e:
             last_error = e
             logger.warning(f"Model {model_name} failed, switching to next... ({e})")
@@ -320,35 +345,151 @@ Content: {summary}
     raise RuntimeError(f"All models failed. Last error: {last_error}")
 
 
-# ---------- Instagram Publisher ----------
-def publish_to_instagram(image_url, caption, max_attempts=2):
-    if not (IG_USER_ID and IG_ACCESS_TOKEN and image_url):
+# ---------- Slide Builder Bridge ----------
+def _infer_news_type(item: dict) -> str:
+    if item.get("is_urgent"):
+        return "breaking"
+    status = str(item.get("status", ""))
+    title = f"{item.get('title_ar', '')} {item.get('title_en', '')}".lower()
+    if "إشاعة" in status or "غير رسمي" in status:
+        return "rumor"
+    if "تأجيل" in title or "delay" in title or "postpone" in title:
+        return "delay"
+    if "cast" in title or "staff" in title or "طاقم" in title:
+        return "cast"
+    if "episode" in title or "حلقة" in title:
+        return "episode"
+    return "poster"
+
+
+def _build_news_payload_for_slides(item: dict) -> dict:
+    news_type = _infer_news_type(item)
+    payload = {
+        "type": news_type,
+        "title": item.get("title_ar") or item.get("title_en") or "خبر أنمي",
+        "meta": item.get("status", "رسمي"),
+        "image": item.get("image_url"),
+        "is_breaking": bool(item.get("is_urgent", False)),
+        "is_popular": is_high_priority_news(item),
+        "extra_slides": item.get("extra_slides") or [],
+    }
+    return payload
+
+
+def _slide_to_public_url(slide_path: Path) -> str | None:
+    if not PUBLIC_MEDIA_BASE_URL:
+        return None
+    rel = slide_path.relative_to(BASE_DIR).as_posix()
+    return f"{PUBLIC_MEDIA_BASE_URL}/{rel}"
+
+
+def _wait_ig_container_ready(creation_id: str, timeout_s: int = 30):
+    status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{creation_id}"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            r = requests.get(
+                status_url,
+                params={"fields": "status_code", "access_token": IG_ACCESS_TOKEN},
+                timeout=15,
+            ).json()
+            code = r.get("status_code")
+            if code == "FINISHED":
+                return True
+            if code == "ERROR":
+                logger.warning(f"IG container {creation_id} entered ERROR state: {r}")
+                return False
+        except Exception:
+            pass
+        time.sleep(2)
+    return True
+
+
+# ---------- Instagram Publisher (Single & Carousel) ----------
+def publish_to_instagram_slides(slide_paths: list[Path], fallback_image_url: str | None, caption: str, max_attempts=2):
+    if not (IG_USER_ID and IG_ACCESS_TOKEN):
+        return False
+
+    urls: list[str] = []
+    for p in slide_paths:
+        pub_url = _slide_to_public_url(p)
+        if pub_url:
+            urls.append(pub_url)
+
+    if not urls and fallback_image_url and is_valid_image(fallback_image_url):
+        urls = [fallback_image_url]
+
+    if not urls:
+        logger.warning("Instagram skipped: no public URLs available for exported PNG slides (set PUBLIC_MEDIA_BASE_URL).")
         return False
 
     for attempt in range(1, max_attempts + 1):
         try:
-            create_url = f"https://graph.facebook.com/v27.0/{IG_USER_ID}/media"
-            payload = {
-                "image_url": image_url,
-                "caption": caption,
-                "access_token": IG_ACCESS_TOKEN,
-            }
-            r1 = requests.post(create_url, data=payload, timeout=30).json()
-            creation_id = r1.get("id")
-            if not creation_id:
-                logger.warning(f"Instagram container failed (attempt {attempt}/{max_attempts}): {r1}")
-                continue
+            create_url = f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}/media"
 
-            time.sleep(3)
+            if len(urls) == 1:
+                r1 = requests.post(
+                    create_url,
+                    data={
+                        "image_url": urls[0],
+                        "caption": caption,
+                        "access_token": IG_ACCESS_TOKEN,
+                    },
+                    timeout=30,
+                ).json()
+                creation_id = r1.get("id")
+                if not creation_id:
+                    logger.warning(f"Instagram single container failed (attempt {attempt}/{max_attempts}): {r1}")
+                    continue
+                _wait_ig_container_ready(creation_id)
+            else:
+                children_ids = []
+                for img_url in urls[:10]:
+                    rc = requests.post(
+                        create_url,
+                        data={
+                            "image_url": img_url,
+                            "is_carousel_item": "true",
+                            "access_token": IG_ACCESS_TOKEN,
+                        },
+                        timeout=30,
+                    ).json()
+                    cid = rc.get("id")
+                    if not cid:
+                        logger.warning(f"Instagram carousel child failed: {rc}")
+                        children_ids = []
+                        break
+                    _wait_ig_container_ready(cid)
+                    children_ids.append(cid)
 
-            publish_url = f"https://graph.facebook.com/v27.0/{IG_USER_ID}/media_publish"
+                if len(children_ids) < 2:
+                    logger.warning(f"Instagram carousel children incomplete (attempt {attempt}/{max_attempts})")
+                    continue
+
+                r1 = requests.post(
+                    create_url,
+                    data={
+                        "media_type": "CAROUSEL",
+                        "children": ",".join(children_ids),
+                        "caption": caption,
+                        "access_token": IG_ACCESS_TOKEN,
+                    },
+                    timeout=30,
+                ).json()
+                creation_id = r1.get("id")
+                if not creation_id:
+                    logger.warning(f"Instagram carousel container failed (attempt {attempt}/{max_attempts}): {r1}")
+                    continue
+                _wait_ig_container_ready(creation_id)
+
+            publish_url = f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}/media_publish"
             r2 = requests.post(
                 publish_url,
                 data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN},
                 timeout=30,
             ).json()
             if "id" in r2:
-                logger.info(f"Published to Instagram! ID: {r2['id']}")
+                logger.info(f"Published to Instagram ({len(urls)} slide(s))! ID: {r2['id']}")
                 return True
             logger.warning(f"Instagram publish failed (attempt {attempt}/{max_attempts}): {r2}")
         except Exception as e:
@@ -369,7 +510,7 @@ def collect_news_to_queue():
     for url in RSS_FEEDS:
         try:
             feed = feedparser.parse(url)
-            for entry in reversed(feed.entries[:5]):
+            for entry in reversed(feed.entries[:FEED_SCAN_LIMIT]):
                 link = entry.get("link", "")
                 if not link or link in known_links:
                     continue
@@ -394,10 +535,39 @@ def collect_news_to_queue():
                     save_history(history)
                     continue
 
-                # Require a verified safe image before persisting an item in the queue.
+                is_urgent = bool(ai_data.get("is_urgent", False))
+                try:
+                    hype_score = max(1, min(10, int(ai_data.get("hype_score", 5))))
+                except (TypeError, ValueError):
+                    hype_score = 5
+
+                if hype_score < MIN_HYPE_SCORE and not is_urgent:
+                    logger.info(f"Skipped (low hype={hype_score}): {title[:60]}")
+                    history.append({
+                        "link": link,
+                        "title_en": title,
+                        "status": f"تخطي - أولوية منخفضة ({hype_score})",
+                    })
+                    known_links.add(link)
+                    save_history(history)
+                    continue
+
+                title_ar = ai_data.get("title_ar", title)
+                status_tag = ai_data.get("status", "رسمي")
+                post_body = ai_data.get("post_text", "")
+                icon = "🚨" if is_urgent or "تحديث" in status_tag or "تأكيد" in status_tag else ("👀" if "إشاعة" in status_tag else "🔥")
+
                 safe_image_url = get_best_safe_image(entry, title, max_search_rounds=3)
-                if not safe_image_url:
-                    logger.warning(f"Not queuing (no safe image found): {title[:60]}")
+                allow_solo_cover = is_high_priority_news({
+                    "title_en": title,
+                    "title_ar": title_ar,
+                    "status": status_tag,
+                    "is_urgent": is_urgent,
+                    "hype_score": hype_score,
+                })
+
+                if not safe_image_url and not allow_solo_cover:
+                    logger.warning(f"Not queuing (no safe image & not high priority): {title[:60]}")
                     history.append({
                         "link": link,
                         "title_en": title,
@@ -407,11 +577,8 @@ def collect_news_to_queue():
                     save_history(history)
                     continue
 
-                status_tag = ai_data.get("status", "رسمي")
-                is_urgent = bool(ai_data.get("is_urgent", False))
-                icon = "🚨" if is_urgent or "تحديث" in status_tag or "تأكيد" in status_tag else ("👀" if "إشاعة" in status_tag else "🔥")
-                title_ar = ai_data.get("title_ar", title)
-                post_body = ai_data.get("post_text", "")
+                if not safe_image_url and allow_solo_cover:
+                    logger.warning(f"Queuing as SOLO COVER exception (no raw image, urgent/popular): {title_ar}")
 
                 queue.append({
                     "link": link,
@@ -422,16 +589,22 @@ def collect_news_to_queue():
                     "post_body": post_body,
                     "image_url": safe_image_url,
                     "is_urgent": is_urgent,
+                    "hype_score": hype_score,
                     "queue_state": "pending",
                     "retries": 0,
                     "ig_retries": 0,
+                    "tg_published": False,
+                    "tg_published_at": None,
                     "source_excerpt": article_content[:400],
                     "queued_at": datetime.now().isoformat(),
                 })
                 known_links.add(link)
                 added_count += 1
                 save_queue(queue)
-                logger.info(f"Added to queue ({len(queue)} waiting, urgent={is_urgent}): {title_ar}")
+                logger.info(
+                    f"Added to queue ({len(queue)} waiting, urgent={is_urgent}, hype={hype_score}, "
+                    f"has_img={bool(safe_image_url)}): {title_ar}"
+                )
 
         except Exception as e:
             logger.error(f"Feed error ({url}): {e}")
@@ -441,6 +614,54 @@ def collect_news_to_queue():
 
 
 # ---------- Step 2: Publish Next Due Item from Queue ----------
+def _finalize_item(queue, history, item, ig_published, published_at, mode="carousel"):
+    if item in queue:
+        queue.remove(item)
+    history.append({
+        "link": item["link"],
+        "title_en": item["title_en"],
+        "title_ar": item["title_ar"],
+        "status": item["status"],
+        "is_urgent": item.get("is_urgent", False),
+        "hype_score": item.get("hype_score", 5),
+        "media_mode": mode,
+        "tg_published": True,
+        "ig_published": bool(ig_published),
+        "published_at": published_at,
+    })
+    save_queue(queue)
+    save_history(history)
+
+
+async def _send_telegram_slides(bot: Bot, chat_id: str, slide_paths: list[Path], caption_html: str, caption_plain: str):
+    if len(slide_paths) == 1:
+        p = slide_paths[0]
+        with open(p, "rb") as fh:
+            if len(caption_html) <= 1024:
+                await bot.send_photo(chat_id=chat_id, photo=fh, caption=caption_html, parse_mode="HTML")
+            else:
+                await bot.send_photo(chat_id=chat_id, photo=fh)
+                await bot.send_message(chat_id=chat_id, text=caption_html, parse_mode="HTML")
+        return
+
+    media_group = []
+    handles = []
+    try:
+        for idx, p in enumerate(slide_paths[:10]):
+            fh = open(p, "rb")
+            handles.append(fh)
+            if idx == 0 and len(caption_plain) <= 1024:
+                media_group.append(InputMediaPhoto(media=fh, caption=caption_plain))
+            else:
+                media_group.append(InputMediaPhoto(media=fh))
+        await bot.send_media_group(chat_id=chat_id, media=media_group)
+        if len(caption_html) > 1024:
+            await bot.send_message(chat_id=chat_id, text=caption_html, parse_mode="HTML")
+    finally:
+        for fh in handles:
+            fh.close()
+
+
 async def process_queue():
     queue = load_queue()
     if not queue:
@@ -448,11 +669,16 @@ async def process_queue():
 
     history = load_history()
 
-    # Drop legacy queued items that have no image so they never fall back to text-only posts.
+    # Drop legacy queued items that have no image and are neither urgent nor popular.
     cleaned_queue = []
     dropped_no_img = 0
     for item in queue:
-        if item.get("queue_state", "pending") == "pending" and not item.get("image_url"):
+        if (
+            item.get("queue_state", "pending") == "pending"
+            and not item.get("tg_published")
+            and not item.get("image_url")
+            and not is_high_priority_news(item)
+        ):
             dropped_no_img += 1
             history.append({
                 "link": item.get("link", ""),
@@ -469,16 +695,50 @@ async def process_queue():
         save_queue(queue)
         save_history(history)
 
-    pending_indices = [
-        i for i, item in enumerate(queue)
-        if item.get("queue_state", "pending") == "pending" and item.get("image_url")
-    ]
-    if not pending_indices:
-        logger.info("No pending items with images in queue.")
-        return
-
     now = datetime.now()
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
+
+    # First: retry Instagram ONLY for items already published to Telegram.
+    ig_pending = [
+        item for item in queue
+        if item.get("queue_state", "pending") == "pending" and item.get("tg_published")
+    ]
+    for item in ig_pending:
+        if item not in queue:
+            continue
+        pub_ts = item.get("tg_published_at") or now.isoformat()
+        if not (IG_USER_ID and IG_ACCESS_TOKEN):
+            logger.warning("IG_USER_ID or IG_ACCESS_TOKEN missing; finalizing item as Telegram-only.")
+            _finalize_item(queue, history, item, False, pub_ts, mode=item.get("media_mode", "carousel"))
+            continue
+
+        ig_caption = (
+            f"{item['icon']} [{item['status']}] {item['title_ar']}\n\n"
+            f"{item['post_body']}\n\n"
+            f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
+        )
+        saved_slides = [Path(p) for p in item.get("exported_slides", []) if Path(p).is_file()]
+        if publish_to_instagram_slides(saved_slides, item.get("image_url"), ig_caption):
+            _finalize_item(queue, history, item, True, pub_ts, mode=item.get("media_mode", "carousel"))
+            logger.info(f"Instagram retry succeeded: {item['title_ar']}")
+        else:
+            item["ig_retries"] = item.get("ig_retries", 0) + 1
+            if item["ig_retries"] >= MAX_RETRIES:
+                _finalize_item(queue, history, item, False, pub_ts, mode=item.get("media_mode", "carousel"))
+                logger.warning(f"Instagram failed permanently after {MAX_RETRIES} retries: {item['title_ar']}")
+            else:
+                save_queue(queue)
+                logger.warning(f"Instagram retry failed ({item['ig_retries']}/{MAX_RETRIES}): {item['title_ar']}")
+
+    pending_indices = [
+        i for i, item in enumerate(queue)
+        if item.get("queue_state", "pending") == "pending"
+        and not item.get("tg_published")
+        and (item.get("image_url") or is_high_priority_news(item))
+    ]
+    if not pending_indices:
+        logger.info("No pending items eligible in queue.")
+        return
 
     today_str = now.date().isoformat()
     admin_drafts_today = sum(
@@ -487,17 +747,31 @@ async def process_queue():
         and h.get("sent_to_admin_at", "").startswith(today_str)
     )
 
-    # Prioritize urgent items first while preserving FIFO order within each tier.
     ordered_indices = sorted(
         pending_indices,
-        key=lambda i: (0 if queue[i].get("is_urgent", False) else 1, i),
+        key=lambda i: (
+            0 if queue[i].get("is_urgent", False) else 1,
+            -int(queue[i].get("hype_score", 5) or 5),
+            i,
+        ),
     )
 
-    last_published_at = None
-    for h in reversed(history):
-        if h.get("status") not in ("تخطي", "تخطي - بلا صورة", "تجاهل - بلا صورة محفوظة", "أُرسل للأدمن") and h.get("published_at"):
-            last_published_at = datetime.fromisoformat(h["published_at"])
-            break
+    pub_times = []
+    skip_statuses = ("تخطي", "تخطي - بلا صورة", "تجاهل - بلا صورة محفوظة", "أُرسل للأدمن")
+    for h in history:
+        st = h.get("status", "")
+        if st not in skip_statuses and not st.startswith("تخطي -") and h.get("published_at"):
+            try:
+                pub_times.append(datetime.fromisoformat(h["published_at"]).replace(tzinfo=None))
+            except ValueError:
+                pass
+    for q in queue:
+        if q.get("tg_published_at"):
+            try:
+                pub_times.append(datetime.fromisoformat(q["tg_published_at"]).replace(tzinfo=None))
+            except ValueError:
+                pass
+    last_published_at = max(pub_times) if pub_times else None
 
     first_item = queue[ordered_indices[0]]
     first_is_urgent = first_item.get("is_urgent", False)
@@ -517,11 +791,14 @@ async def process_queue():
                 f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
             )
             try:
-                img_url = first_item["image_url"]
-                if len(draft_caption) <= 1024:
-                    await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url, caption=draft_caption)
+                img_url = first_item.get("image_url")
+                if img_url:
+                    if len(draft_caption) <= 1024:
+                        await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url, caption=draft_caption)
+                    else:
+                        await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url)
+                        await bot.send_message(chat_id=ADMIN_CHAT_ID, text=draft_caption)
                 else:
-                    await bot.send_photo(chat_id=ADMIN_CHAT_ID, photo=img_url)
                     await bot.send_message(chat_id=ADMIN_CHAT_ID, text=draft_caption)
 
                 sent_item = queue.pop(ordered_indices[0])
@@ -539,7 +816,6 @@ async def process_queue():
                 logger.error(f"Failed to send draft to admin: {e}")
         return
 
-    # Iterate by unique item reference so popping never shifts remaining candidates.
     candidates = [queue[i] for i in ordered_indices]
     published_any = False
 
@@ -549,97 +825,106 @@ async def process_queue():
 
         image_url = item.get("image_url")
         is_urgent = item.get("is_urgent", False)
+        allow_solo = is_high_priority_news(item)
 
-        if not image_url or not is_image_safe(image_url):
-            logger.warning(f"Skipping candidate (unsafe or missing image): {item['title_ar']}")
-            item["retries"] = item.get("retries", 0) + 1
-            if item["retries"] >= MAX_RETRIES:
-                item["queue_state"] = "rejected_image"
+        if image_url and not is_image_safe(image_url):
+            logger.warning(f"Candidate image failed safety check for '{item['title_ar']}'.")
+            if allow_solo:
+                logger.info("Proceeding with SOLO COVER exception (dropping unsafe raw image).")
+                image_url = None
+                item["image_url"] = None
+            else:
+                item["retries"] = item.get("retries", 0) + 1
+                if item["retries"] >= MAX_RETRIES:
+                    item["queue_state"] = "rejected_image"
+                save_queue(queue)
+                continue
+
+        if not image_url and not allow_solo:
+            continue
+
+        slide_payload = _build_news_payload_for_slides({**item, "image_url": image_url})
+        item_out_dir = SLIDES_WORK_DIR / f"item_{abs(hash(item['link'])) % 1000000}"
+
+        try:
+            slide_paths, mode = export_slides_png(slide_payload, out_dir=item_out_dir)
+        except Exception as e:
+            retries = item.get("retries", 0) + 1
+            item["retries"] = retries
+            logger.warning(f"Slide export failed (retry {retries}/{MAX_RETRIES}) for '{item['title_ar']}': {e}")
+            if retries >= MAX_RETRIES:
+                item["queue_state"] = "failed_slides"
             save_queue(queue)
             continue
 
-        full_caption = (
-            f"{item['icon']} <b>[{item['status']}] {item['title_ar']}</b>\n\n"
-            f"{item['post_body']}\n\n"
+        full_caption_html = (
+            f"{item['icon']} <b>[{html.escape(item['status'])}] {html.escape(item['title_ar'])}</b>\n\n"
+            f"{html.escape(item['post_body'])}\n\n"
             f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
         )
-        ig_caption = (
+        plain_caption = (
             f"{item['icon']} [{item['status']}] {item['title_ar']}\n\n"
             f"{item['post_body']}\n\n"
             f"#أنمي #أخبار_الأنمي #AniScoop #AnimeNews"
         )
 
-        # Publish photo-only to Telegram; never fall back to text-only sendMessage.
-        tg_published = False
         try:
-            if len(full_caption) <= 1024:
-                await bot.send_photo(
-                    chat_id=TELEGRAM_CHANNEL_ID,
-                    photo=image_url,
-                    caption=full_caption,
-                    parse_mode="HTML",
-                )
-            else:
-                await bot.send_photo(chat_id=TELEGRAM_CHANNEL_ID, photo=image_url)
-                await bot.send_message(
-                    chat_id=TELEGRAM_CHANNEL_ID,
-                    text=full_caption,
-                    parse_mode="HTML",
-                )
-            tg_published = True
+            await _send_telegram_slides(bot, TELEGRAM_CHANNEL_ID, slide_paths, full_caption_html, plain_caption)
         except Exception as e:
             retries = item.get("retries", 0) + 1
             item["retries"] = retries
             if retries >= MAX_RETRIES:
                 item["queue_state"] = "failed"
-                logger.error(f"Telegram photo failed permanently for '{item['title_ar']}': {e}")
+                logger.error(f"Telegram media failed permanently for '{item['title_ar']}': {e}")
             else:
-                logger.warning(f"Telegram photo failed (retry {retries}/{MAX_RETRIES}) for '{item['title_ar']}': {e}")
+                logger.warning(f"Telegram media failed (retry {retries}/{MAX_RETRIES}) for '{item['title_ar']}': {e}")
             save_queue(queue)
             continue
+
+        item["tg_published"] = True
+        item["tg_published_at"] = now.isoformat()
+        item["media_mode"] = mode
+        item["exported_slides"] = [str(p) for p in slide_paths]
+        save_queue(queue)
+        published_any = True
 
         if not (IG_USER_ID and IG_ACCESS_TOKEN):
-            logger.warning("IG_USER_ID or IG_ACCESS_TOKEN missing; skipping Instagram publish.")
-            continue
+            logger.warning("IG_USER_ID or IG_ACCESS_TOKEN missing; finalizing as Telegram-only.")
+            _finalize_item(queue, history, item, False, item["tg_published_at"], mode=mode)
+            break
 
-        ig_published = publish_to_instagram(image_url, ig_caption)
+        ig_published = publish_to_instagram_slides(slide_paths, image_url, plain_caption)
         if not ig_published:
-            logger.warning(f"Instagram publish failed for '{item['title_ar']}', trying next candidate.")
             item["ig_retries"] = item.get("ig_retries", 0) + 1
             if item["ig_retries"] >= MAX_RETRIES:
-                item["queue_state"] = "ig_failed"
-            save_queue(queue)
-            continue
+                _finalize_item(queue, history, item, False, item["tg_published_at"], mode=mode)
+                logger.warning(f"Instagram failed permanently for '{item['title_ar']}'.")
+            else:
+                save_queue(queue)
+                logger.warning(
+                    f"Instagram publish failed ({item['ig_retries']}/{MAX_RETRIES}) for '{item['title_ar']}'; "
+                    f"will retry IG only on next cycle."
+                )
+            break
 
-        queue.remove(item)
-        save_queue(queue)
-
+        _finalize_item(queue, history, item, True, item["tg_published_at"], mode=mode)
         tag = "🚨 URGENT" if is_urgent else "✅ Normal"
-        logger.info(f"{tag} Published to Telegram & Instagram: {item['title_ar']} (Remaining: {len(queue)})")
-
-        history.append({
-            "link": item["link"],
-            "title_en": item["title_en"],
-            "title_ar": item["title_ar"],
-            "status": item["status"],
-            "is_urgent": is_urgent,
-            "tg_published": tg_published,
-            "ig_published": ig_published,
-            "published_at": now.isoformat(),
-        })
-        save_history(history)
-        published_any = True
+        logger.info(
+            f"{tag} Published ({mode}, {len(slide_paths)} slide(s)) to Telegram & Instagram: "
+            f"{item['title_ar']} (Remaining: {len(queue)})"
+        )
         break
 
     if not published_any:
-        logger.warning("No queued item could be published to both Telegram and Instagram in this cycle.")
+        logger.warning("No queued item could be published in this cycle.")
 
 
 def main():
     logger.info("AniScoop Bot cycle started!")
     logger.info(
         f"Check: {CHECK_INTERVAL_SECONDS // 60}m | Normal gap: {NORMAL_GAP_SECONDS // 60}m | "
-        f"Urgent gap: {URGENT_GAP_SECONDS // 60}m | Admin draft cap: {MAX_ADMIN_DRAFTS_PER_DAY}"
+        f"Urgent gap: {URGENT_GAP_SECONDS // 60}m | Admin draft cap: {MAX_ADMIN_DRAFTS_PER_DAY} | "
+        f"Min hype: {MIN_HYPE_SCORE}"
     )
 
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"

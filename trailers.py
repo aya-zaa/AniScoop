@@ -10,8 +10,8 @@ AniScoop Trailers — نشر الإعلانات التشويقية (Trailer / Te
 المسار الكامل:
   collect  -> قنوات يوتيوب الرسمية -> فلترة -> Groq يكتب الوصف العربي -> فحص صورة الغلاف -> الطابور
   publish  -> تنزيل الفيديو -> فحص إطارات منه بنموذج الرؤية -> ترجمة (إن توفرت) محروقة على الفيديو
-              -> تيليغرام (sendVideo)  ->  إنستغرام Reel
-              -> وإذا تعذّر الريل: منشور صورة على إنستغرام يخبر أن الفيديو متوفر على تيليغرام
+              -> تيليغرام (sendVideo)  ->  إنستغرام Reel (مع تحويل فوري لـ 9:16 بخلفية سوداء إن رفض المقاس الأصلي)
+              -> فقط بعد استنفاد كل محاولات الريل (3 دورات): منشور صورة يخبر أن الفيديو متوفر على تيليغرام
 
 الترجمة (بالأولوية):
   1) ترجمة عربية رسمية موجودة على يوتيوب
@@ -91,8 +91,8 @@ ACTIVE_START_HOUR = _env_int("TRAILER_ACTIVE_START", 10)   # يشمل
 ACTIVE_END_HOUR = _env_int("TRAILER_ACTIVE_END", 23)       # لا يشمل
 QUEUE_MAX = 12
 ITEM_TTL_HOURS = 24 * 7
-STALE_PRIORITY_HOURS = 24            # بعد هذه المدة يتقدّم العنصر على أولوية الترجمة
-SCAN_PER_SOURCE = 6
+STALE_PRIORITY_HOURS = 24            # بعد هذه المدة يتقدّم العنصر كي لا يُحبس في الطابور
+SCAN_PER_SOURCE = 15
 MAX_PUBLISH_ATTEMPTS_PER_RUN = 2
 MAX_RETRIES = 3
 HISTORY_KEEP = 300
@@ -106,7 +106,7 @@ IG_MAX_BYTES = 280 * 1024 * 1024
 
 # reel (الافتراضي) | announce (منشور صورة فقط) | off
 IG_MODE = os.getenv("TRAILER_IG_MODE", "reel").lower()
-# تحويل نسخة الريل لـ 9:16 بخلفية ضبابية (الأفضل لإنستغرام)
+# true = 9:16 بخلفية ضبابية | false = الأبعاد الأصلية (مع تحوّل تلقائي لـ 9:16 بخلفية سوداء إذا رفض إنستغرام)
 IG_VERTICAL = os.getenv("TRAILER_IG_VERTICAL", "false").lower() == "true"
 
 TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
@@ -127,11 +127,14 @@ SUB_STYLE = (
     "Outline=1.6,Shadow=0,Alignment=2,MarginV=16"
 )
 
-TRAILER_RE = re.compile(r"\b(trailer|teaser|pv|promotional video|promo video|announcement)\b", re.I)
+TRAILER_RE = re.compile(
+    r"(?:\b(?:trailer|teaser|pv|promotional video|promo video|announcement|special video)\b|予告|特報|ティザー|本PV|第\d+弾PV)",
+    re.I,
+)
 EXCLUDE_RE = re.compile(
     r"(\b(episode|ep\.?\s?\d+|opening|ending|creditless|reaction|review|recap|amv|unboxing|"
     r"interview|livestream|live stream|panel|behind the scenes|making of|top \d+|ranking|"
-    r"compilation|shorts?|dub|dubbed|clip|merch)\b|#shorts)",
+    r"compilation|shorts?|dub|dubbed|clip|merch|cm)\b|#shorts|ショート|切り抜き|番宣|CM)",
     re.I,
 )
 
@@ -232,6 +235,17 @@ def extract_json(raw, opener="{"):
     if start < 0 or end <= start:
         raise ValueError("no JSON found in model output")
     return json.loads(raw[start:end])
+
+
+def _clean_title_ar(title_ar, kind):
+    t = (title_ar or "").strip()
+    k = (kind or "").strip()
+    if not t or not k:
+        return t
+    # إزالة تكرار نوع العرض في بداية أو نهاية العنوان (مثل: "– إعلان تشويقي (PV)")
+    t = re.sub(r"^\s*\[\s*" + re.escape(k) + r"\s*\]\s*", "", t).strip()
+    t = re.sub(r"\s*[-–—|:]\s*" + re.escape(k) + r"\s*$", "", t).strip()
+    return t or (title_ar or "").strip()
 
 
 # ============================== Groq (text + vision) ==============================
@@ -369,26 +383,29 @@ def best_thumbnail(video_id):
 # ============================== AI: analysis + Arabic copy ==============================
 def analyze_trailer(meta, recent_history):
     recent = "\n".join(
-        f"- [{h.get('status', '')}] {h.get('title_en', '')}" for h in recent_history[-20:]
+        f"- [{h.get('status', '')}] {h.get('title_en', '')}" for h in recent_history[-25:]
     ) or "No previous trailers yet."
     description = re.sub(r"https?://\S+", "", meta.get("description") or "")[:1500]
     prompt = f"""
 You are a professional anime editor for an Arabic Telegram and Instagram channel called AniScoop.
-Decide whether the YouTube video below is an OFFICIAL promotional trailer worth publishing, and write the Arabic post.
+Decide whether the YouTube video below is an OFFICIAL promotional trailer worth publishing, rate its mainstream popularity, and write a clean Arabic post modeled after top anime news pages.
 Return ONLY a valid JSON object with this exact schema:
 
 {{
   "should_publish": true or false,
   "kind": "تريلر رسمي" or "تيزر" or "إعلان تشويقي (PV)",
-  "title_ar": "Catchy, concise Arabic title. Keep the anime's official English/romaji name in Latin letters.",
-  "post_text": "Arabic description (40 to 90 words) in short paragraphs separated by blank lines (\\n\\n). Brief bullets with '• ' allowed for key facts (release date, studio, platform, cast, theme song). No URLs."
+  "hype_score": 1 to 10 integer,
+  "title_ar": "Catchy, concise Arabic title. Keep the anime's official English/romaji name in Latin letters. Do NOT repeat the 'kind' label inside title_ar.",
+  "post_text": "Crisp Arabic post (40 to 80 words): 1 short hook sentence, then 2 to 4 bullet points with '• ' for confirmed facts ONLY (release date, studio, platform, cast, theme song), separated by blank lines (\\n\\n), ending with 1 short Arabic engagement question. No URLs."
 }}
 
 STRICT RULES:
 1. should_publish = true ONLY for official trailers / teasers / PVs / announcement trailers of an anime series, season, or film.
-2. should_publish = false for: episodes, clips, openings/endings, reactions, reviews, recaps, interviews, event streams, merchandise, game-only or non-anime content, dubs, or a video that duplicates one in the recent list (a NEW trailer/PV of the same anime is fine).
-3. Only state facts present in the title/description below. NEVER invent dates, studios, cast, or plot. If a detail is missing, OMIT it silently. No placeholders like "[TBD]".
-4. Write "title_ar" and "post_text" in Arabic.
+2. should_publish = false for: episodes, clips, openings/endings, reactions, reviews, recaps, interviews, event streams, merchandise, game-only or non-anime content, dubs, or an exact re-upload of the SAME trailer already listed below (a DIFFERENT/NEW trailer, PV, or theme-song trailer of the same anime IS allowed).
+3. hype_score (integer 1 to 10): 9-10 = massive global franchise/sequel/film; 6-8 = popular seasonal anime or well-known studio; 4-5 = mid/standard anime; 1-3 = very obscure/minor project.
+4. Only state facts present in the title/description below. NEVER invent dates, studios, cast, or plot. Do NOT add generic plot summaries for sequel seasons of famous anime unless needed for a brand-new series and present in the description. Omit missing details silently; no placeholders like "[TBD]".
+5. Format song bullets cleanly without messy nested quotes/dashes (example: "• أغنية البداية: I'm not the Villain بأداء HANA").
+6. Write "title_ar" and "post_text" in Arabic.
 
 Recently published trailers:
 {recent}
@@ -530,9 +547,16 @@ def encode_tg(workdir, src, srt, crf=26, max_h=720):
     return os.path.join(workdir, out)
 
 
-def encode_ig(workdir, src, srt, vertical=True, crf=24):
-    out = "ig.mp4"
-    if vertical:
+def encode_ig(workdir, src, srt, vertical=True, crf=24, pad_black=False, out="ig.mp4"):
+    if pad_black:
+        # إطار 9:16 بخلفية سوداء نظيفة مع وضع الترجمة على صورة الفيديو نفسها
+        vf = (
+            "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2"
+            f"{_sub_filter(srt)},"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
+        )
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-vf", vf]
+    elif vertical:
         fg = f"[b]scale=1080:-2{_sub_filter(srt)}[fg]"
         fc = (
             "[0:v]split=2[a][b];"
@@ -541,8 +565,8 @@ def encode_ig(workdir, src, srt, vertical=True, crf=24):
         )
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", fc, "-map", "[out]"]
     else:
-          vf = f"scale=-2:'min(1080,trunc(ih/2)*2)'{_sub_filter(srt)}"
-          cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-vf", vf]
+        vf = f"scale=-2:'min(1080,trunc(ih/2)*2)'{_sub_filter(srt)}"
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-vf", vf]
     cmd += [
         "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
@@ -572,6 +596,8 @@ def check_frames_safe(workdir, src, duration, points=(0.12, 0.35, 0.6, 0.85)):
 class Media:
     tg_path: Optional[str] = None
     ig_path: Optional[str] = None
+    src_name: Optional[str] = None
+    srt_name: Optional[str] = None
     width: int = 0
     height: int = 0
     duration: float = 0.0
@@ -579,7 +605,7 @@ class Media:
     extra: dict = field(default_factory=dict)
 
 
-def prepare_media(item, workdir, need_tg, need_ig):
+def prepare_media(item, workdir, need_tg, need_ig, pad_black=False):
     from yt_dlp import YoutubeDL
     sub_lang = item.get("sub_lang") if item.get("sub_mode") != "none" else None
     opts = ydl_base_opts()
@@ -612,7 +638,7 @@ def prepare_media(item, workdir, need_tg, need_ig):
     check_frames_safe(workdir, src, dur)
 
     srt, used = prepare_subtitles(item, workdir)
-    media = Media(width=w, height=h, duration=dur, subs_used=used)
+    media = Media(width=w, height=h, duration=dur, subs_used=used, src_name=src, srt_name=srt)
 
     if need_tg:
         crf, max_h = 26, 720
@@ -628,7 +654,7 @@ def prepare_media(item, workdir, need_tg, need_ig):
         media.width = int(round(w * out_h / h / 2) * 2) if h else w
 
     if need_ig:
-        media.ig_path = encode_ig(workdir, src, srt, vertical=IG_VERTICAL)
+        media.ig_path = encode_ig(workdir, src, srt, vertical=IG_VERTICAL, pad_black=pad_black)
         if os.path.getsize(media.ig_path) > IG_MAX_BYTES:
             raise TransientError("reel file above Instagram size limit")
     return media
@@ -895,14 +921,22 @@ def collect_trailers():
                 save_history(history)
                 continue
 
+            kind = ai.get("kind", "تريلر رسمي")
+            title_ar = _clean_title_ar(ai.get("title_ar", title), kind)
+            try:
+                hype_score = max(1, min(10, int(ai.get("hype_score", 5))))
+            except (TypeError, ValueError):
+                hype_score = 5
+
             sub_mode, sub_lang = pick_sub_track(meta)
             queue.append({
                 "video_id": vid,
                 "link": f"https://www.youtube.com/watch?v={vid}",
                 "source": name,
                 "title_en": title,
-                "title_ar": ai.get("title_ar", title),
-                "kind": ai.get("kind", "تريلر رسمي"),
+                "title_ar": title_ar,
+                "kind": kind,
+                "hype_score": hype_score,
                 "post_body": ai.get("post_text", ""),
                 "duration": dur,
                 "thumb_url": thumb_url,
@@ -911,6 +945,7 @@ def collect_trailers():
                 "queue_state": "pending",
                 "retries": 0,
                 "ig_retries": 0,
+                "ig_native_failed": False,
                 "tg_message_id": None,
                 "tg_link": None,
                 "tg_published_at": None,
@@ -920,7 +955,7 @@ def collect_trailers():
             added += 1
             save_queue(queue)
             save_history(history)
-            logger.info(f"Queued trailer ({len(queue)} waiting, subs={sub_mode}): {ai.get('title_ar')}")
+            logger.info(f"Queued trailer ({len(queue)} waiting, hype={hype_score}, subs={sub_mode}): {title_ar}")
 
     save_history(history)
     if added:
@@ -963,7 +998,8 @@ def order_pending(items, now):
     def key(it):
         queued = parse_ts(it.get("queued_at")) or now
         stale = (now - queued).total_seconds() > STALE_PRIORITY_HOURS * 3600
-        return (0 if stale else 1, rank.get(it.get("sub_mode", "none"), 2), queued)
+        hype = int(it.get("hype_score", 5) or 5)
+        return (0 if stale else 1, -hype, rank.get(it.get("sub_mode", "none"), 2), queued)
 
     return sorted(items, key=key)
 
@@ -976,6 +1012,7 @@ def _finalize(queue, history, item, status, **extra):
         "link": item["link"],
         "title_en": item["title_en"],
         "title_ar": item["title_ar"],
+        "hype_score": item.get("hype_score", 5),
         "status": status,
     }
     if item.get("tg_message_id"):
@@ -993,6 +1030,8 @@ async def publish_item(item, queue, history):
     need_tg = not item.get("tg_message_id")
     ig_mode = decide_ig_mode(item)
     need_ig_video = ig_mode == "reel"
+    # إذا فشل المقاس الأصلي في محاولة سابقة، نستعمل مباشرة إطار 9:16 بخلفية سوداء
+    pad_black = bool(item.get("ig_native_failed"))
 
     workdir = os.path.join(PREVIEW_DIR, item["video_id"]) if DRY_RUN else tempfile.mkdtemp(prefix="trailer_")
     workdir = os.path.abspath(workdir)  # ffmpeg يعمل بـ cwd=workdir لذا نحتاج مساراً مطلقاً
@@ -1001,7 +1040,7 @@ async def publish_item(item, queue, history):
         media = None
         if need_tg or need_ig_video:
             try:
-                media = prepare_media(item, workdir, need_tg=need_tg, need_ig=need_ig_video)
+                media = prepare_media(item, workdir, need_tg=need_tg, need_ig=need_ig_video, pad_black=pad_black)
             except RejectedVideo as e:
                 if not need_tg and ig_mode != "off" and not DRY_RUN:
                     ig_ok, ig_info = ig_publish_image(
@@ -1057,7 +1096,8 @@ async def publish_item(item, queue, history):
 
         if DRY_RUN:
             logger.info(
-                f"[DRY-RUN] '{item['title_ar']}' | subs={used} | ig_mode={ig_mode} | "
+                f"[DRY-RUN] '{item['title_ar']}' | hype={item.get('hype_score', 5)} | subs={used} | "
+                f"ig_mode={ig_mode} | pad_black={pad_black} | "
                 f"tg={media.tg_path if media else None} | ig={media.ig_path if media else None}")
             return "published"
 
@@ -1076,34 +1116,79 @@ async def publish_item(item, queue, history):
             item["tg_message_id"] = msg_id
             item["tg_link"] = tg_message_link(msg_id)
             item["tg_published_at"] = now_local().isoformat()
-            save_queue(queue)  # نحفظ فوراً كي لا يُنشر على تيليغرام مرتين
+            item["retries"] = 0  # نصفر عدّاد التحضير ليحصل إنستغرام على كامل محاولاته
+            save_queue(queue)    # نحفظ فوراً كي لا يُنشر على تيليغرام مرتين
             logger.info(f"Published to Telegram: {item['title_ar']}")
 
         # ---- Instagram ----
         ig_ok, ig_how, ig_info = False, "off", None
+        tg_link = item.get("tg_link")
+
         if ig_mode == "off":
             logger.info("Instagram disabled or not configured; Telegram only.")
-        else:
-            tg_link = item.get("tg_link")
-            if ig_mode == "reel" and media and media.ig_path:
-                ig_ok, ig_info = ig_publish_reel(media.ig_path, build_ig_reel_caption(item, used, tg_link))
-                ig_how = "reel"
-                if not ig_ok:
-                    logger.warning(f"Reel failed ({ig_info}); falling back to announcement post.")
-            if not ig_ok:
-                ig_ok, ig_info = ig_publish_image(item["thumb_url"], build_ig_announce_caption(item, tg_link))
-                ig_how = "announce"
+        elif ig_mode == "reel":
+            caption = build_ig_reel_caption(item, used, tg_link)
+            if media and media.ig_path:
+                ig_ok, ig_info = ig_publish_reel(media.ig_path, caption)
+                ig_how = "reel_9x16" if pad_black else "reel"
+            else:
+                ig_info = {"stage": "missing_media"}
+
+            # إن فشل الريل العرضي الأصلي، نعيد الترميز فوراً لـ 9:16 بخلفية سوداء ونحاول في نفس التشغيل
+            stage = ig_info.get("stage") if isinstance(ig_info, dict) else None
+            if (not ig_ok) and (not pad_black) and media and media.src_name and stage != "create_container":
+                logger.warning(
+                    f"Initial Reel failed ({ig_info}); retrying immediately with 9:16 black canvas."
+                )
+                try:
+                    fallback_path = encode_ig(
+                        workdir, media.src_name, media.srt_name,
+                        vertical=False, pad_black=True, out="ig_9x16.mp4",
+                    )
+                    if os.path.getsize(fallback_path) <= IG_MAX_BYTES:
+                        ig_ok, ig_info = ig_publish_reel(fallback_path, caption)
+                        ig_how = "reel_9x16"
+                        if not ig_ok:
+                            item["ig_native_failed"] = True
+                    else:
+                        logger.warning("9:16 black fallback exceeded IG_MAX_BYTES.")
+                        ig_info = {"stage": "size_limit_9x16"}
+                except Exception as fe:
+                    logger.warning(f"9:16 black fallback error: {fe}")
+                    ig_info = {"stage": "fallback_9x16_exception", "response": str(fe)}
+
             if ig_ok:
                 logger.info(f"Instagram OK via {ig_how}: {item['title_ar']}")
             else:
-                logger.warning(f"Instagram failed: {ig_info}")
-
-        if ig_mode != "off" and not ig_ok:
-            item["ig_retries"] = item.get("ig_retries", 0) + 1
-            if item["ig_retries"] < MAX_RETRIES:
-                save_queue(queue)  # تيليغرام تم؛ نعيد إنستغرام فقط لاحقاً
-                return "published"
-            ig_how = "failed"
+                item["ig_retries"] = item.get("ig_retries", 0) + 1
+                logger.warning(
+                    f"Reel failed ({item['ig_retries']}/{MAX_RETRIES}): {ig_info}"
+                )
+                if item["ig_retries"] < MAX_RETRIES:
+                    save_queue(queue)  # نُبقي العنصر لإعادة محاولة الريل فقط في الدورات القادمة
+                    return "published"
+                logger.warning("All Reel attempts exhausted; falling back to announcement post.")
+                ig_ok, ig_info = ig_publish_image(
+                    item["thumb_url"], build_ig_announce_caption(item, tg_link)
+                )
+                ig_how = "announce" if ig_ok else "failed"
+                if ig_ok:
+                    logger.info(f"Instagram OK via announce (last resort): {item['title_ar']}")
+                else:
+                    logger.warning(f"Instagram announce fallback also failed: {ig_info}")
+        else:
+            ig_ok, ig_info = ig_publish_image(
+                item["thumb_url"], build_ig_announce_caption(item, tg_link)
+            )
+            ig_how = "announce" if ig_ok else "failed"
+            if ig_ok:
+                logger.info(f"Instagram OK via announce: {item['title_ar']}")
+            else:
+                item["ig_retries"] = item.get("ig_retries", 0) + 1
+                logger.warning(f"Instagram announce failed ({item['ig_retries']}/{MAX_RETRIES}): {ig_info}")
+                if item["ig_retries"] < MAX_RETRIES:
+                    save_queue(queue)
+                    return "published"
 
         _finalize(
             queue, history, item, "نُشر",
@@ -1154,7 +1239,7 @@ async def process_queue(force=False):
     for it in pending[:MAX_PUBLISH_ATTEMPTS_PER_RUN + 3]:
         if attempts >= MAX_PUBLISH_ATTEMPTS_PER_RUN:
             break
-        logger.info(f"Publishing: {it['title_ar']} (subs={it.get('sub_mode')})")
+        logger.info(f"Publishing: {it['title_ar']} (hype={it.get('hype_score', 5)}, subs={it.get('sub_mode')})")
         result = await publish_item(it, queue, history)
         if result in ("published", "blocked"):
             break          # نجح، أو يوتيوب يحظر كل التنزيلات فلا فائدة من المتابعة
@@ -1177,7 +1262,8 @@ def main():
 
     logger.info(
         f"AniScoop Trailers started | dry_run={DRY_RUN} force={force} | gap={MIN_GAP_SECONDS // 3600}h "
-        f"max/day={MAX_PER_DAY} hours={ACTIVE_START_HOUR}-{ACTIVE_END_HOUR} ({TIMEZONE}) ig_mode={IG_MODE}")
+        f"max/day={MAX_PER_DAY} hours={ACTIVE_START_HOUR}-{ACTIVE_END_HOUR} ({TIMEZONE}) "
+        f"ig_mode={IG_MODE} ig_vertical={IG_VERTICAL} ig_max_s={IG_REEL_MAX_SECONDS}")
 
     if not DRY_RUN:
         ensure_state_files()
