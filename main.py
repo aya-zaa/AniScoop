@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from telegram import Bot, InputMediaPhoto
 from dotenv import load_dotenv
 from groq import Groq
+from openai import OpenAI
 from typing import Any
 from media_builder import (
     BASE_DIR,
@@ -32,7 +33,8 @@ logger = logging.getLogger("AniScoop")
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
 
 # Optional Instagram Graph API credentials.
 IG_USER_ID = os.getenv("IG_USER_ID")
@@ -56,15 +58,47 @@ MAX_RETRIES = 3
 FEED_SCAN_LIMIT = 10
 MIN_HYPE_SCORE = int(os.getenv("MIN_HYPE_SCORE", "4"))
 
-client = Groq(api_key=GROQ_API_KEY)
+client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+openrouter_client = (
+    OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=OPENROUTER_API_KEY,
+        default_headers={
+            "HTTP-Referer": "https://github.com/aya-zaa/AniScoop",
+            "X-Title": "AniScoop",
+        },
+    )
+    if OPENROUTER_API_KEY
+    else None
+)
 
 # Ordered LLM fallback chain for news analysis and Arabic copywriting.
 TEXT_MODELS = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
 ]
+OPENROUTER_TEXT_MODELS = [
+    m.strip()
+    for m in (
+        os.getenv(
+            "OPENROUTER_TEXT_MODELS",
+            "openrouter/free,meta-llama/llama-3.3-70b-instruct:free,qwen/qwen3-next-80b-a3b-instruct:free",
+        )
+    ).split(",")
+    if m.strip()
+]
 
 VISION_MODEL = "qwen/qwen3.8-27b"
+OPENROUTER_VISION_MODELS = [
+    m.strip()
+    for m in (
+        os.getenv(
+            "OPENROUTER_VISION_MODELS",
+            "google/gemma-4-31b-it:free,nvidia/nemotron-3.5-super-vl:free,openrouter/free",
+        )
+    ).split(",")
+    if m.strip()
+]
 
 # RSS sources for anime news ingestion.
 RSS_FEEDS = [
@@ -114,6 +148,65 @@ def _extract_json_object(raw):
     if start < 0 or end <= start:
         raise ValueError("No JSON object found in model output")
     return json.loads(raw[start:end])
+
+
+def _is_rate_limit_error(err: Exception) -> bool:
+    txt = str(err).lower()
+    return "429" in txt or "rate_limit" in txt or "tokens per day" in txt or "tpd" in txt
+
+
+def _chat_completion_with_fallback(
+    messages: list[dict[str, Any]],
+    *,
+    groq_models: list[str],
+    openrouter_models: list[str],
+    max_tokens: int,
+    role_label: str,
+):
+    last_error = None
+    saw_rate_limit = False
+
+    if client:
+        for model_name in groq_models:
+            try:
+                logger.info(f"[{role_label}] Trying Groq model: {model_name}")
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                if content:
+                    return content
+                raise ValueError("Empty response content from Groq")
+            except Exception as e:
+                last_error = e
+                if _is_rate_limit_error(e):
+                    saw_rate_limit = True
+                logger.warning(f"[{role_label}] Groq model {model_name} failed, switching... ({e})")
+
+    if openrouter_client:
+        for model_name in openrouter_models:
+            try:
+                logger.info(f"[{role_label}] Trying OpenRouter fallback model: {model_name}")
+                resp = openrouter_client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                if content:
+                    return content
+                raise ValueError("Empty response content from OpenRouter")
+            except Exception as e:
+                last_error = e
+                if _is_rate_limit_error(e):
+                    saw_rate_limit = True
+                logger.warning(f"[{role_label}] OpenRouter model {model_name} failed, switching... ({e})")
+
+    if saw_rate_limit:
+        raise RuntimeError(f"RATE_LIMIT_429: {last_error}")
+    raise RuntimeError(f"[{role_label}] All providers/models failed. Last error: {last_error}")
 
 
 # ---------- Image Extraction & Safety Check ----------
@@ -216,7 +309,8 @@ def get_best_safe_image(entry, title_en, max_search_rounds=3):
                 continue
             seen_urls.add(url)
             logger.info(f"[Round {round_num}] Checking image candidate {idx}/{len(candidates)}: {url}")
-            if is_image_safe(url):
+            safe, _ = check_image_safety(url)
+            if safe:
                 return url
 
         if round_num < max_search_rounds:
@@ -237,9 +331,10 @@ def fetch_full_article_text(link):
         return ""
 
 
-def is_image_safe(image_url):
+def check_image_safety(image_url) -> tuple[bool, bool]:
+    """Returns (is_safe, provider_quota_or_network_error)."""
     if not image_url:
-        return False
+        return False, False
     try:
         img_resp = requests.get(
             image_url,
@@ -251,38 +346,47 @@ def is_image_safe(image_url):
         img_b64 = base64.b64encode(img_resp.content).decode("utf-8")
         data_url = f"data:{content_type};base64,{img_b64}"
 
-        response = client.chat.completions.create(
-            model=VISION_MODEL,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "Inspect this anime image strictly for a family-friendly audience. "
-                                "Reply with ONLY a JSON object: {\"safe\": true} or {\"safe\": false}. "
-                                "Set safe to false if the image contains any nudity, revealing outfits, "
-                                "suggestive poses, ecchi, fanservice, sexually suggestive themes, or explicit content."
-                            ),
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": data_url},
-                        },
-                    ],
-                }
-            ],
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Inspect this anime image strictly for a family-friendly audience. "
+                            "Reply with ONLY a JSON object: {\"safe\": true} or {\"safe\": false}. "
+                            "Set safe to false if the image contains any nudity, revealing outfits, "
+                            "suggestive poses, ecchi, fanservice, sexually suggestive themes, or explicit content."
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_url},
+                    },
+                ],
+            }
+        ]
+        raw_content = _chat_completion_with_fallback(
+            messages,
+            groq_models=[VISION_MODEL],
+            openrouter_models=OPENROUTER_VISION_MODELS,
             max_tokens=150,
+            role_label="vision",
         )
-        result = _extract_json_object(response.choices[0].message.content.strip())
+        result = _extract_json_object(raw_content)
         is_safe = bool(result.get("safe", False))
         if not is_safe:
             logger.info("Image rejected by safety filter (suggestive/NSFW detected).")
-        return is_safe
+        return is_safe, False
     except Exception as e:
+        quota_err = _is_rate_limit_error(e)
         logger.warning(f"Image safety check failed: {e}")
-        return False
+        return False, quota_err
+
+
+def is_image_safe(image_url):
+    safe, _ = check_image_safety(image_url)
+    return safe
 
 
 # ---------- AI News Analysis & Arabic Post Generation ----------
@@ -327,22 +431,14 @@ Title: {title}
 Content: {summary}
 """
 
-    last_error = None
-    for model_name in TEXT_MODELS:
-        try:
-            logger.info(f"Trying model: {model_name}")
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=2000,
-            )
-            return _extract_json_object(response.choices[0].message.content.strip())
-        except Exception as e:
-            last_error = e
-            logger.warning(f"Model {model_name} failed, switching to next... ({e})")
-            continue
-
-    raise RuntimeError(f"All models failed. Last error: {last_error}")
+    raw_content = _chat_completion_with_fallback(
+        [{"role": "user", "content": prompt}],
+        groq_models=TEXT_MODELS,
+        openrouter_models=OPENROUTER_TEXT_MODELS,
+        max_tokens=2000,
+        role_label="text",
+    )
+    return _extract_json_object(raw_content)
 
 
 # ---------- Slide Builder Bridge ----------
@@ -587,7 +683,13 @@ def collect_news_to_queue():
                     continue
 
                 logger.info(f"Analyzing for queue: {title[:50]}...")
-                ai_data = analyze_and_write_post(title, article_content, history)
+                try:
+                    ai_data = analyze_and_write_post(title, article_content, history)
+                except Exception as e:
+                    if _is_rate_limit_error(e):
+                        logger.warning(f"Rate limit reached during analysis; stopping feed scan for this cycle: {e}")
+                        return
+                    raise
 
                 if not ai_data.get("should_publish", False):
                     logger.info("Skipped (duplicate or irrelevant)")
@@ -649,6 +751,7 @@ def collect_news_to_queue():
                     "icon": icon,
                     "post_body": post_body,
                     "image_url": safe_image_url,
+                    "image_verified": bool(safe_image_url),
                     "is_urgent": is_urgent,
                     "hype_score": hype_score,
                     "queue_state": "pending",
@@ -892,18 +995,26 @@ async def process_queue():
         is_urgent = item.get("is_urgent", False)
         allow_solo = is_high_priority_news(item)
 
-        if image_url and not is_image_safe(image_url):
-            logger.warning(f"Candidate image failed safety check for '{item['title_ar']}'.")
-            if allow_solo:
-                logger.info("Proceeding with SOLO COVER exception (dropping unsafe raw image).")
-                image_url = None
-                item["image_url"] = None
-            else:
-                item["retries"] = item.get("retries", 0) + 1
-                if item["retries"] >= MAX_RETRIES:
-                    item["queue_state"] = "rejected_image"
+        if image_url and not item.get("image_verified"):
+            safe, quota_err = check_image_safety(image_url)
+            if safe:
+                item["image_verified"] = True
                 save_queue(queue)
+            elif quota_err:
+                logger.warning(f"Image safety check hit quota/network error for '{item['title_ar']}'; keeping queued.")
                 continue
+            else:
+                logger.warning(f"Candidate image failed safety check for '{item['title_ar']}'.")
+                if allow_solo:
+                    logger.info("Proceeding with SOLO COVER exception (dropping unsafe raw image).")
+                    image_url = None
+                    item["image_url"] = None
+                else:
+                    item["retries"] = item.get("retries", 0) + 1
+                    if item["retries"] >= MAX_RETRIES:
+                        item["queue_state"] = "rejected_image"
+                    save_queue(queue)
+                    continue
 
         if not image_url and not allow_solo:
             continue
