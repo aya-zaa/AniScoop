@@ -124,12 +124,13 @@
     "sub_lang": null,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
-    "ig_native_failed": false,
-    "tg_message_id": null,
-    "tg_link": null,
-    "tg_published_at": null,
-    "queued_at": "2026-12-22T22:18:31.037846+01:00"
+    "ig_retries": 1,
+    "ig_native_failed": true,
+    "tg_message_id": 78,
+    "tg_link": "https://t.me/AniScoop_new/78",
+    "tg_published_at": "2026-12-23T16:03:16.103209+01:00",
+    "queued_at": "2026-12-22T22:18:31.037846+01:00",
+    "subs_used": null
   },
   {
     "video_id": "S3iBRgoDH9g",
@@ -240,5 +241,27 @@
     "tg_link": null,
     "tg_published_at": null,
     "queued_at": "2026-12-22T22:59:39.970092+01:00"
+  },
+  {
+    "video_id": "z_o_Me1wNcE",
+    "link": "https://www.youtube.com/watch?v=z_o_Me1wNcE",
+    "source": "Netflix Anime",
+    "title_en": "Bride of the Barrier Master | Official Trailer #2 | Netflix Anime",
+    "title_ar": "عروسة حارسة الحواجز – Bride of the Barrier Master",
+    "kind": "تريلر رسمي",
+    "hype_score": 5,
+    "post_body": "تستعد Netflix لإطلاق مسلسل جديد يجمع بين الفنتازيا والرومانسية!\n\n• تاريخ العرض: 6 يناير (حلقة خاصة مدتها ساعة)\n\n• منصة البث: Netflix\n\n• الأغنية الختامية: Falling in Love (feat. DAZBEE, Yoh Kamiyama) بأداء MAISONde\n\nهل أنتم متحمسون لمعرفة مصير هانا وساكو؟",
+    "duration": 93,
+    "thumb_url": "https://i.ytimg.com/vi/z_o_Me1wNcE/maxresdefault.jpg",
+    "sub_mode": "none",
+    "sub_lang": null,
+    "queue_state": "pending",
+    "retries": 0,
+    "ig_retries": 0,
+    "ig_native_failed": false,
+    "tg_message_id": null,
+    "tg_link": null,
+    "tg_published_at": null,
+    "queued_at": "2026-12-23T16:01:49.848106+01:00"
   }
 ]

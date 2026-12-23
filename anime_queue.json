@@ -218,35 +218,16 @@
     "hype_score": 7,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
-    "tg_published": false,
-    "tg_published_at": null,
-    "source_excerpt": "The staff of Sekiro: No Defeat , the new anime based on FromSoftware 's Sekiro: Shadows Die Twice game, revealed on Wednesday the main promotional video and January 6 premiere for the anime's eight-episode television series. The video announces and previews the opening theme song \"KIN-GYO\" by KITAMI , the solo project of Reiji Okamoto , bassist of the rock band OKAMOTO'S . The staff also apologize",
-    "queued_at": "2026-12-23T11:14:17.459940"
-  },
-  {
-    "link": "https://crunchyroll.com/news/latest/2026/12/23/sekiro-no-defeat-anime-series-january-6-2027-premiere-main-trailer",
-    "title_en": "Sekiro: No Defeat Anime Series Premieres January 6, 2027",
-    "title_ar": "مسلسل سِيكيرو: لا هزيمة يُعرض في 6 يناير 2027",
-    "status": "رسمي",
-    "icon": "🚨",
-    "post_body": "خبر مدهش لعشاق اللعبة! \n\n• تاريخ العرض الرسمي: 6 يناير 2027.\n\n• تم إصدار مُقَدِّم جديد يكشف عن أغنية الافتتاحية والختامية للمسلسل.\n\nما رأيكم في تحويل سِيكيرو إلى أنيمي؟",
-    "image_url": "https://a.storyblok.com/f/178900/2237x1342/60cb526fe6/sekiro-no-defeat.png",
-    "image_verified": true,
-    "is_urgent": true,
-    "hype_score": 7,
-    "queue_state": "pending",
-    "retries": 0,
     "ig_retries": 1,
     "tg_published": true,
-    "tg_published_at": "2026-12-23T11:15:25.485337",
-    "source_excerpt": "A new trailer was also released announcing the opening, ending theme songs",
-    "queued_at": "2026-12-23T11:15:10.951479",
+    "tg_published_at": "2026-12-23T15:01:17.331244",
+    "source_excerpt": "The staff of Sekiro: No Defeat , the new anime based on FromSoftware 's Sekiro: Shadows Die Twice game, revealed on Wednesday the main promotional video and January 6 premiere for the anime's eight-episode television series. The video announces and previews the opening theme song \"KIN-GYO\" by KITAMI , the solo project of Reiji Okamoto , bassist of the rock band OKAMOTO'S . The staff also apologize",
+    "queued_at": "2026-12-23T11:14:17.459940",
     "media_mode": "carousel",
     "exported_slides": [
-      "/home/runner/work/AniScoop/AniScoop/out_slides/item_159832/01_cover.png",
-      "/home/runner/work/AniScoop/AniScoop/out_slides/item_159832/02_raw.png"
+      "/home/runner/work/AniScoop/AniScoop/out_slides/item_808674/01_cover.png",
+      "/home/runner/work/AniScoop/AniScoop/out_slides/item_808674/02_raw.png"
     ],
-    "last_ig_error": "carousel children incomplete (message=Only photo or video can be accepted as media type. | code=9004 | subcode=2207052 | fbtrace_id=AX4JcFHdhrYXDhDX0GTv7Xa)"
+    "last_ig_error": "carousel children incomplete (message=Only photo or video can be accepted as media type. | code=9004 | subcode=2207052 | fbtrace_id=AGjsszTHchtRN5lwl6aJjim)"
   }
 ]
