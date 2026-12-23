@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import requests
 from playwright.sync_api import sync_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -80,9 +81,30 @@ def is_valid_image(img: str | None) -> bool:
     return candidate.is_file() and candidate.stat().st_size > 0
 
 
+def is_public_image_ready(url: str | None, timeout: int = 10) -> bool:
+    """يتحقق أن الرابط العام متاح فعلاً ويعيد صورة صالحة (200 + image/*)."""
+    if not url or not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    try:
+        r = requests.get(
+            u,
+            stream=True,
+            timeout=timeout,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        ok = r.status_code == 200 and ctype.startswith("image/")
+        r.close()
+        return ok
+    except Exception:
+        return False
+
+
 def _normalize_text(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", text.strip().lower())
-    return cleaned
+    return re.sub(r"\s+", " ", text.strip().lower())
 
 
 def is_high_priority_news(news: dict[str, Any]) -> bool:
@@ -106,12 +128,6 @@ def is_high_priority_news(news: dict[str, Any]) -> bool:
 
 
 def build_carousel_payload(news: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
-    """
-    يبني قائمة الشرائح مرتبة للنشر (01 الغلاف، 02 الخام، 03+ إضافي).
-    يرجع: (slides, mode)
-      - mode="carousel": صورتان أو أكثر
-      - mode="solo_cover": صورة واحدة فقط للخبر العاجل/المشهور عند غياب الصورة الخام
-    """
     title = str(news.get("title", "")).strip()
     if not title:
         raise ValueError("عنوان الخبر مطلوب.")
@@ -159,7 +175,11 @@ def build_carousel_payload(news: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                 continue
             extra_title = str(extra.get("title", "")).strip()
             extra_img = extra.get("image")
-            valid_extra_img = extra_img.strip() if is_valid_image(extra_img) and isinstance(extra_img, str) else clean_raw
+            valid_extra_img = (
+                extra_img.strip()
+                if is_valid_image(extra_img) and isinstance(extra_img, str)
+                else clean_raw
+            )
             if not extra_title and not is_valid_image(extra_img):
                 continue
             slides.append(
@@ -208,28 +228,30 @@ def _inject_payload_into_preview(
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 24px;
+        gap: 28px;
       }
       .logo {
         object-fit: contain;
-        height: 132px;
-        max-height: 140px;
+        height: 185px;
+        max-height: 200px;
         width: auto;
-        max-width: 360px;
+        max-width: 460px;
         display: block;
-        filter: none;
+        filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.55));
       }
       .cover-bg {
         filter: none !important;
         opacity: 1 !important;
+        background-size: cover !important;
+        background-position: center !important;
       }
       .cover-overlay {
         backdrop-filter: none !important;
         background: linear-gradient(
           to top,
-          rgba(10, 12, 18, 0.92) 0%,
-          rgba(10, 12, 18, 0.45) 55%,
-          rgba(10, 12, 18, 0.25) 100%
+          rgba(10, 12, 18, 0.94) 0%,
+          rgba(10, 12, 18, 0.42) 55%,
+          rgba(10, 12, 18, 0.28) 100%
         );
       }
       .raw-box {
@@ -243,7 +265,7 @@ def _inject_payload_into_preview(
       .raw-box img {
         width: 100%;
         height: 100%;
-        object-fit: contain;
+        object-fit: cover;
         display: block;
       }
     </style>
@@ -274,7 +296,7 @@ def _inject_payload_into_preview(
           }}
           const bgStyle = s.image ? `background-image: url('${{s.image}}');` : '';
           const soloClass = s.solo_mode ? ' solo-cover' : '';
-          const titleSize = (s.title || '').length > 55 ? '58px' : '74px';
+          const titleSize = (s.title || '').length > 55 ? '60px' : '76px';
           return `
             <div class="slide-wrap">
               <div class="slide${{soloClass}}" data-kind="${{s.kind}}">
@@ -308,10 +330,7 @@ def export_slides_png(
     out_dir: Path | None = None,
     preview_path: Path | None = None,
 ) -> tuple[list[Path], str]:
-    """
-    يصدّر صور الخبر بصيغة PNG بالترتيب الصحيح.
-    يرجع: (exported_paths, mode)
-    """
+    """يصدّر صور الخبر بصيغة PNG عالية الوضوح بالترتيب الصحيح."""
     target_dir = Path(out_dir) if out_dir else OUT_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -330,7 +349,7 @@ def export_slides_png(
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
-            page = browser.new_page(viewport={"width": 1280, "height": 1280}, device_scale_factor=1)
+            page = browser.new_page(viewport={"width": 1280, "height": 1280}, device_scale_factor=2)
             page.goto(temp_html.as_uri(), wait_until="networkidle", timeout=30000)
             page.wait_for_timeout(1200)
 
