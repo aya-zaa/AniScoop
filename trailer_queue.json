@@ -124,7 +124,7 @@
     "sub_lang": null,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 1,
+    "ig_retries": 2,
     "ig_native_failed": true,
     "tg_message_id": 78,
     "tg_link": "https://t.me/AniScoop_new/78",
@@ -147,12 +147,13 @@
     "sub_lang": null,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "ig_native_failed": false,
-    "tg_message_id": null,
-    "tg_link": null,
-    "tg_published_at": null,
-    "queued_at": "2026-12-22T22:18:51.463329+01:00"
+    "tg_message_id": 81,
+    "tg_link": "https://t.me/AniScoop_new/81",
+    "tg_published_at": "2026-12-23T20:12:07.364447+01:00",
+    "queued_at": "2026-12-22T22:18:51.463329+01:00",
+    "subs_used": null
   },
   {
     "video_id": "qtIKkR-RIm4",
