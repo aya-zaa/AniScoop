@@ -1040,14 +1040,111 @@ def _probe_video_specs(path):
         return {}
 
 
+def _host_reel_temp(path):
+    """Host the Reel MP4 on a temporary public host OUTSIDE the repo so
+    Meta can fetch it via video_url and process it asynchronously.
+    The resumable rupload path processes inside the upload request and
+    gives up after ~35s, which kills longer (60s+) Reels with
+    ProcessingFailedError even when the file is valid."""
+    name = os.path.basename(path)
+    hosts = []
+    # tmpfiles first: it is the host that actually works from Actions.
+    try:
+        with open(path, "rb") as fh:
+            r = requests.post(
+                "https://tmpfiles.org/api/v1/upload",
+                data={"expire": "21600"},
+                files={"file": (name, fh, "video/mp4")},
+                timeout=300, headers={"User-Agent": "AniScoop/1.0"})
+        page = ((r.json() or {}).get("data") or {}).get("url", "")
+        if page:
+            page = page.replace("http://", "https://", 1)
+            direct = None
+            try:
+                html_page = requests.get(page, timeout=30).text
+                m = re.search(r"https://tmpfiles\.org/dl/[^\"\'<> ]+", html_page)
+                if m:
+                    direct = m.group(0)
+            except Exception:
+                pass
+            hosts.append(("tmpfiles", direct or page.replace(
+                "tmpfiles.org/", "tmpfiles.org/dl/", 1)))
+    except Exception as e:
+        logger.warning(f"Reel tmpfiles hosting failed: {e}")
+    for label, endpoint, extra in (
+            ("litterbox",
+             "https://litterbox.catbox.moe/resources/internals/api.php",
+             {"time": "72h"}),
+            ("catbox", "https://catbox.moe/user/api.php", {})):
+        try:
+            with open(path, "rb") as fh:
+                r = requests.post(
+                    endpoint, data={"reqtype": "fileupload", **extra},
+                    files={"fileToUpload": (name, fh, "video/mp4")},
+                    timeout=300, headers={"User-Agent": "AniScoop/1.0"})
+            url = (r.text or "").strip()
+            if r.status_code == 200 and url.startswith("https://"):
+                hosts.append((label, url))
+            else:
+                logger.warning(f"Reel {label} hosting failed: {url[:120]}")
+        except Exception as e:
+            logger.warning(f"Reel {label} hosting failed: {e}")
+    for label, url in hosts:
+        try:
+            head = requests.head(url, timeout=30, allow_redirects=True)
+            ctype = head.headers.get("Content-Type", "")
+            if head.status_code == 200 and (
+                    "video" in ctype or "octet-stream" in ctype):
+                logger.info(f"Reel hosted temporarily on {label} for video_url.")
+                return url
+            logger.warning(f"Reel host {label} not fetchable as video "
+                           f"({head.status_code}, {ctype}).")
+        except Exception as e:
+            logger.warning(f"Reel host {label} check failed: {e}")
+    return None
+
+
+def _ig_publish_reel_url(video_url, caption, cover_url=None):
+    """Reels container from a public video_url: Meta downloads and
+    processes asynchronously, so long Reels are not cut off."""
+    data = {"media_type": "REELS", "video_url": video_url,
+            "caption": caption[:2200], "access_token": IG_ACCESS_TOKEN}
+    if cover_url:
+        data["cover_url"] = cover_url
+    else:
+        data["thumb_offset"] = "1000"
+    r1 = requests.post(f"{_ig_base()}/{IG_USER_ID}/media", data=data,
+                       timeout=60).json()
+    cid = r1.get("id")
+    if not cid:
+        return False, {"stage": "create_container_url", "response": r1}
+    ok, status = _ig_wait_finished(cid)
+    if not ok:
+        return False, {"stage": "processing_url", "response": status}
+    ok, res = _ig_publish_container(cid)
+    if ok:
+        return True, {"stage": "publish_url", "response": res}
+    return False, {"stage": "publish_url", "response": res}
+
+
 def ig_publish_reel(path, caption, cover_url=None):
-    """Resumable Reel upload. NOTE: share_to_feed is NOT a supported
-    parameter of the resumable flow and can get the container rejected,
-    so it is deliberately not sent."""
+    """Publish a Reel. Primary path: temporary hosting + video_url
+    (async processing, safe for long Reels). Fallback: resumable
+    rupload. NOTE: share_to_feed is NOT sent on the resumable flow."""
     specs = _probe_video_specs(path)
     logger.info(f"Reel specs: {specs}")
     if specs.get("duration", 99) < 3:
         return False, {"stage": "validate", "response": "video shorter than 3s"}
+    hosted = _host_reel_temp(path)
+    if hosted:
+        try:
+            ok, info = _ig_publish_reel_url(hosted, caption, cover_url)
+            if ok:
+                return True, info
+            logger.warning(f"Reel video_url path failed, falling back "
+                           f"to resumable: {info}")
+        except Exception as e:
+            logger.warning(f"Reel video_url exception, falling back: {e}")
     last = None
     for attempt in range(1, 3):
         try:
