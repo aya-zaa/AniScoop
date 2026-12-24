@@ -124,7 +124,7 @@
     "sub_lang": null,
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 1,
+    "ig_retries": 2,
     "ig_native_failed": false,
     "tg_message_id": 81,
     "tg_link": "https://t.me/AniScoop_new/81",
@@ -241,5 +241,27 @@
     "tg_link": null,
     "tg_published_at": null,
     "queued_at": "2026-12-23T16:01:49.848106+01:00"
+  },
+  {
+    "video_id": "BFdqj12XJIc",
+    "link": "https://www.youtube.com/watch?v=BFdqj12XJIc",
+    "source": "Netflix Anime",
+    "title_en": "Fall in Love, You False Angels | Official Teaser | Netflix Anime",
+    "title_ar": "قصة حب ملائكة مزيفة Fall in Love, You False Angels",
+    "kind": "عرض تشويقي",
+    "hype_score": 5,
+    "post_body": "قصة حب مدرسية تنقلب على توقعاتكم!\n\n• تاريخ الإطلاق: أبريل 2027\n\n• المنصة: نتفليكس (Netflix Anime)\n\n• متاح بصوت أصلي بـ 13 لغة، من الإنجليزية إلى الهندية\n\nما رأيكم في فكرة ملائكة ذات وجهين؟",
+    "duration": 41,
+    "thumb_url": "https://i.ytimg.com/vi/BFdqj12XJIc/maxresdefault.jpg",
+    "sub_mode": "none",
+    "sub_lang": null,
+    "queue_state": "pending",
+    "retries": 0,
+    "ig_retries": 0,
+    "ig_native_failed": false,
+    "tg_message_id": null,
+    "tg_link": null,
+    "tg_published_at": null,
+    "queued_at": "2026-12-24T04:04:10.326097+01:00"
   }
 ]
