@@ -223,6 +223,6 @@ AniScoop/
 
 **AniScoop — Your Anime Source**
 
-بواسطة [آية زعنوني](https://github.com/aya-zaa)
+بواسطة [aya zaanouni](https://github.com/aya-zaa)
 
 </div>
