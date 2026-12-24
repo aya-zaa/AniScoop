@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 from groq import Groq
 from openai import OpenAI
 from telegram import Bot, InputMediaPhoto
+from telegram.request import HTTPXRequest
 
 from media_builder import (
     BASE_DIR,
@@ -1125,7 +1126,7 @@ async def process_queue():
     if not queue:
         return
     now = now_local()
-    bot = Bot(token=TELEGRAM_BOT_TOKEN)
+    bot = Bot(token=TELEGRAM_BOT_TOKEN, request=HTTPXRequest(connect_timeout=30, read_timeout=180, write_timeout=180, pool_timeout=30))
 
     # Expire stale items so old news never publishes late.
     fresh = []

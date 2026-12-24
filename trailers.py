@@ -276,6 +276,16 @@ def llm(prompt, max_tokens=2000):
 
 
 def vision_is_safe(data: bytes, content_type="image/jpeg"):
+    for attempt in range(3):
+        verdict = _vision_is_safe_once(data, content_type)
+        if verdict is not None:
+            return verdict
+        if attempt < 2:
+            time.sleep(20 * (attempt + 1))
+    return None
+
+
+def _vision_is_safe_once(data: bytes, content_type="image/jpeg"):
     try:
         b64 = base64.b64encode(data).decode("utf-8")
         r = groq_client().chat.completions.create(
@@ -838,7 +848,8 @@ def build_ig_announce_caption(item, tg_link):
 # ============================== Telegram ==============================
 async def tg_send_video(item, media, caption_html):
     from telegram import Bot
-    bot = Bot(token=TELEGRAM_BOT_TOKEN)
+    from telegram.request import HTTPXRequest
+    bot = Bot(token=TELEGRAM_BOT_TOKEN, request=HTTPXRequest(connect_timeout=30, read_timeout=180, write_timeout=180, pool_timeout=30))
     short = len(caption_html) <= 1024
     title_only = caption_html.split("\n\n")[0]
     with open(media.tg_path, "rb") as f:
