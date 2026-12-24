@@ -80,12 +80,13 @@
     "sub_lang": "en",
     "queue_state": "pending",
     "retries": 0,
-    "ig_retries": 0,
+    "ig_retries": 1,
     "ig_native_failed": false,
-    "tg_message_id": null,
-    "tg_link": null,
-    "tg_published_at": null,
-    "queued_at": "2026-12-22T22:17:13.646263+01:00"
+    "tg_message_id": 90,
+    "tg_link": "https://t.me/AniScoop_new/90",
+    "tg_published_at": "2026-12-24T12:05:08.603714+01:00",
+    "queued_at": "2026-12-22T22:17:13.646263+01:00",
+    "subs_used": "translated"
   },
   {
     "video_id": "lnVZG0etgus",
@@ -174,28 +175,6 @@
     "tg_link": null,
     "tg_published_at": null,
     "queued_at": "2026-12-22T22:19:55.117931+01:00"
-  },
-  {
-    "video_id": "FN42T38Ok4k",
-    "link": "https://www.youtube.com/watch?v=FN42T38Ok4k",
-    "source": "MAPPA",
-    "title_en": "『チェンソーマン 刺客篇』ティザーPV③／Chainsaw Man –  Assassins Arc Official Trailer 3",
-    "title_ar": "Chainsaw Man يعلن عن قوس القتلة – صيف 2027",
-    "kind": "تيزر",
-    "hype_score": 9,
-    "post_body": "تستعد Chainsaw Man لعودة مدمرة مع قصة القتلة!\n\n• موعد البث: صيف 2027\n\n• الإستوديو: MAPPA\n\n• منصة العرض: القنوات التلفزيونية اليابانية\n\n• فريق التمثيل الصوتي: كيتسوسوكي توتيا (دينجي)، كوري إيتا (ماكيما)، نايتسوكي هاناي (بيم)\n\nما هو توقعكم للمعركة القادمة؟",
-    "duration": 105,
-    "thumb_url": "https://i.ytimg.com/vi/FN42T38Ok4k/maxresdefault.jpg",
-    "sub_mode": "none",
-    "sub_lang": null,
-    "queue_state": "pending",
-    "retries": 0,
-    "ig_retries": 0,
-    "ig_native_failed": false,
-    "tg_message_id": null,
-    "tg_link": null,
-    "tg_published_at": null,
-    "queued_at": "2026-12-22T22:59:39.970092+01:00"
   },
   {
     "video_id": "z_o_Me1wNcE",
