@@ -4,5 +4,5 @@ python-telegram-bot
 python-dotenv
 groq
 beautifulsoup4
-playwright>=1.48.0
 openai
+Pillow>=10.3

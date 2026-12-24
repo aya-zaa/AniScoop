@@ -2,329 +2,186 @@
 <html lang="ar" dir="rtl">
   <head>
     <meta charset="UTF-8" />
-    <title>AniScoop Dynamic Preview</title>
+    <title>AniScoop — معاينة تصميم السلايدات</title>
+    <!--
+      Visual reference for the AniScoop carousel design.
+      Production slides are rendered by media_builder.py with Pillow at
+      1080x1350 JPEG: 1) cover with headline, 2) full image uncropped,
+      3) key-details slide when the topic has enough facts.
+      This page only mirrors that design for quick manual preview.
+    -->
     <style>
       @font-face {
         font-family: "Alexandria";
-        src: url("./assets/fonts/Alexandria-Black.ttf") format("truetype");
-        font-weight: 900;
+        src: url("./assets/fonts/Alexandria-ExtraBold.ttf") format("truetype");
+        font-weight: 800;
       }
       @font-face {
         font-family: "Alexandria";
         src: url("./assets/fonts/Alexandria-Bold.ttf") format("truetype");
         font-weight: 700;
       }
+      * { box-sizing: border-box; }
       body {
-        margin: 0;
-        padding: 20px;
-        background: #0d0f14;
-        color: #fff;
+        margin: 0; padding: 28px; background: #0d0f14; color: #fff;
         font-family: "Alexandria", sans-serif;
       }
+      h1.page { text-align: center; font-size: 28px; margin: 0 0 6px; }
+      p.sub { text-align: center; color: #94a3b8; margin: 0 0 26px; }
       .controls {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-        justify-content: center;
-        margin-bottom: 24px;
+        display: flex; gap: 10px; flex-wrap: wrap;
+        justify-content: center; margin-bottom: 24px;
       }
       .controls button {
-        font-family: "Alexandria", sans-serif;
-        padding: 10px 16px;
-        border-radius: 10px;
-        border: 1px solid #2c3240;
-        background: #181c26;
-        color: #fff;
-        cursor: pointer;
-        font-weight: 700;
+        font-family: inherit; padding: 10px 18px; border-radius: 999px;
+        border: 1px solid #2c3240; background: #181c26; color: #fff;
+        cursor: pointer; font-weight: 700;
       }
-      .controls button.active {
-        background: #e11d48;
-        border-color: #e11d48;
-      }
+      .controls button.active { background: #e11d48; border-color: #e11d48; }
       .grid {
-        display: flex;
-        gap: 24px;
-        flex-wrap: wrap;
-        justify-content: center;
+        display: flex; gap: 24px; flex-wrap: wrap; justify-content: center;
       }
       .slide-wrap {
-        width: 486px;
-        height: 486px;
-        overflow: hidden;
-        border-radius: 16px;
-        border: 1px solid #232836;
-        background: #141821;
+        width: 432px; height: 540px; overflow: hidden;
+        border-radius: 18px; border: 1px solid #232836; background: #141821;
       }
       .slide {
-        width: 1080px;
-        height: 1080px;
-        position: relative;
-        transform: scale(0.45);
-        transform-origin: top right;
+        width: 1080px; height: 1350px; position: relative;
+        transform: scale(0.4); transform-origin: top right;
       }
       .cover-bg {
-        position: absolute;
-        inset: 0;
-        background-size: cover;
-        background-position: center;
-        filter: blur(20px) brightness(0.45);
-        transform: scale(1.12);
+        position: absolute; inset: 0;
+        background-size: cover; background-position: center 30%;
       }
       .cover-overlay {
-        position: relative;
-        z-index: 2;
-        height: 100%;
-        padding: 56px;
-        box-sizing: border-box;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        background: linear-gradient(
-          180deg,
-          rgba(12, 14, 20, 0.55) 0%,
-          rgba(12, 14, 20, 0.92) 100%
-        );
+        position: relative; z-index: 2; height: 100%; padding: 56px 64px;
+        display: flex; flex-direction: column; justify-content: space-between;
+        background: linear-gradient(180deg, rgba(10,12,18,.45) 0%,
+          rgba(10,12,18,0) 30%, rgba(10,12,18,.55) 62%, rgba(10,12,18,.96) 100%);
       }
       .top-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
+        display: flex; align-items: flex-start; justify-content: space-between;
       }
-      .logo {
-        width: 210px;
-        height: 210px;
-        object-fit: cover;
-        border-radius: 28px;
-        background: transparent;
-        padding: 0;
-        border: none;
-        mix-blend-mode: screen;
+      .logo-chip {
+        background: rgba(255,255,255,.95); border-radius: 999px;
+        padding: 10px 24px; height: 96px; display: flex; align-items: center;
       }
+      .logo-chip img { height: 76px; width: auto; display: block; }
       .badge {
-        color: #fff;
-        padding: 14px 28px;
-        border-radius: 999px;
-        font-weight: 700;
-        font-size: 30px;
+        color: #fff; padding: 16px 32px; border-radius: 999px;
+        font-weight: 700; font-size: 36px; margin-top: 12px;
       }
-      .title {
-        font-weight: 900;
-        line-height: 1.25;
-        margin: 0 0 18px;
+      .headline { border-right: 10px solid var(--accent); padding-right: 36px; }
+      .title { font-weight: 800; line-height: 1.32; margin: 0 0 16px; font-size: 66px; }
+      .meta { font-size: 36px; color: #cbd5e1; font-weight: 700; margin: 0; }
+      .counter {
+        position: absolute; left: 48px; bottom: 48px; z-index: 3;
+        background: rgba(0,0,0,.6); padding: 12px 24px; border-radius: 999px;
+        font-size: 32px; font-weight: 700; direction: ltr;
       }
-      .meta {
-        font-size: 30px;
-        color: #cbd5e1;
-        font-weight: 700;
-        margin: 0;
+      .full-wrap {
+        position: absolute; inset: 0; padding: 176px 56px 128px;
+        display: flex; align-items: center; justify-content: center;
+        background: #10131c;
       }
-      .raw-box {
-        width: 100%;
-        height: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: #0b0d12;
-        color: #94a3b8;
-        font-size: 36px;
-        text-align: center;
-        padding: 40px;
-        box-sizing: border-box;
+      .full-wrap img {
+        max-width: 100%; max-height: 100%; object-fit: contain;
+        border-radius: 24px; box-shadow: 0 24px 70px rgba(0,0,0,.65);
       }
-      .raw-box img {
-        width: 100%;
-        height: 100%;
-        object-fit: contain;
-      }
+      .details { padding: 240px 72px 72px; height: 100%;
+        background: linear-gradient(180deg, #171b28, #0b0d12); }
+      .details h2 { font-size: 56px; line-height: 1.35; margin: 0 0 28px; }
+      .details .rule { width: 150px; height: 10px; border-radius: 5px;
+        background: var(--accent); margin-bottom: 64px; }
+      .details li { font-size: 42px; font-weight: 700; line-height: 1.5;
+        margin-bottom: 34px; list-style: none; position: relative;
+        padding-right: 48px; }
+      .details li::before { content: ""; position: absolute; right: 0; top: 24px;
+        width: 22px; height: 22px; border-radius: 50%; background: var(--accent); }
+      .details ul { margin: 0; padding: 0; }
     </style>
   </head>
   <body>
+    <h1 class="page">AniScoop — تصميم منشورات الأخبار</h1>
+    <p class="sub">1080×1350 • الغلاف بالعنوان، ثم الصورة كاملة، ثم أهم التفاصيل حسب الموضوع</p>
     <div class="controls" id="controls"></div>
     <div class="grid" id="grid"></div>
 
     <script>
       function svgPoster(title, sub, bg1, bg2, accent) {
         const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1080" viewBox="0 0 1080 1080">
-      <defs>
-        <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="${bg1}"/>
-          <stop offset="100%" stop-color="${bg2}"/>
-        </linearGradient>
-      </defs>
-      <rect width="1080" height="1080" fill="url(#g)"/>
-      <circle cx="820" cy="340" r="290" fill="${accent}" opacity="0.28"/>
-      <circle cx="260" cy="780" r="340" fill="#ffffff" opacity="0.06"/>
-      <rect x="90" y="120" width="900" height="840" rx="36" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="4"/>
-      <text x="540" y="510" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="68" font-weight="900">${title}</text>
-      <text x="540" y="595" text-anchor="middle" fill="#e2e8f0" font-family="Arial, sans-serif" font-size="38">${sub}</text>
+    <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350">
+      <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/>
+      </linearGradient></defs>
+      <rect width="1080" height="1350" fill="url(#g)"/>
+      <circle cx="760" cy="430" r="330" fill="${accent}" opacity="0.3"/>
+      <circle cx="300" cy="950" r="380" fill="#ffffff" opacity="0.07"/>
+      <text x="540" y="640" text-anchor="middle" fill="#ffffff"
+        font-family="Arial, sans-serif" font-size="72" font-weight="900">${title}</text>
+      <text x="540" y="730" text-anchor="middle" fill="#e2e8f0"
+        font-family="Arial, sans-serif" font-size="40">${sub}</text>
     </svg>`;
         return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
       }
 
-      const NEWS_SAMPLES = [
-        {
-          label: "بوستر رسمي",
-          badge: "بوستر رسمي",
-          accent: "#e11d48",
-          title: "الكشف عن البوستر التشويقي للموسم الجديد",
-          meta: "استوديو MAPPA • قريباً",
-          image: svgPoster(
-            "SEASON 2 KEY VISUAL",
-            "OFFICIAL POSTER • RAW",
-            "#1e1b4b",
-            "#881337",
-            "#fb7185",
-          ),
-          extraSlides: [],
-        },
-        {
-          label: "تأجيل عرض",
-          badge: "تأجيل رسمي",
-          accent: "#d97706",
+      const SAMPLES = [
+        { label: "موسم جديد", badge: "موسم جديد", accent: "#db2777",
+          title: "رسميًا: الموسم الثاني يعود في جانفي 2027 مع بوستر جديد",
+          meta: "إعلان رسمي • استوديو MAPPA",
+          image: svgPoster("SEASON 2", "KEY VISUAL", "#1e1b4b", "#881337", "#fb7185"),
+          details: ["العرض يبدأ في جانفي 2027", "الاستوديو: MAPPA",
+                    "الكشف عن البوستر التشويقي الأول"] },
+        { label: "تأجيل", badge: "تأجيل رسمي", accent: "#d97706",
           title: "تأجيل عرض الحلقة 12 إلى الأسبوع القادم",
           meta: "لأسباب إنتاجية • المصدر الرسمي",
-          image: svgPoster(
-            "EPISODE 12 DELAYED",
-            "PRODUCTION SCHEDULE",
-            "#292524",
-            "#78350f",
-            "#fbbf24",
-          ),
-          extraSlides: [
-            {
-              badge: "تفاصيل الموعد",
-              title: "الموعد الجديد: الأحد القادم",
-              meta: "نفس التوقيت المعتاد",
-            },
-          ],
-        },
-        {
-          label: "طاقم العمل",
-          badge: "طاقم العمل",
-          accent: "#2563eb",
-          title: "الإعلان عن مخرج الفيلم ومصمم الشخصيات",
-          meta: "تفاصيل الإنتاج • خبر حصري",
-          image: svgPoster(
-            "STAFF ANNOUNCEMENT",
-            "DIRECTOR & CHARA DESIGN",
-            "#0f172a",
-            "#1d4ed8",
-            "#60a5fa",
-          ),
-          extraSlides: [],
-        },
-        {
-          label: "حلقة جديدة",
-          badge: "حلقة اليوم",
-          accent: "#7c3aed",
-          title: "ملخص وصور الحلقة الجديدة متاحة الآن",
-          meta: "الحلقة 08 • البث الرسمي",
-          image: svgPoster(
-            "EPISODE 08 PREVIEW",
-            "STILL FRAMES • RAW",
-            "#1e1b4b",
-            "#5b21b6",
-            "#c084fc",
-          ),
-          extraSlides: [],
-        },
-        {
-          label: "إشاعة / تسريب",
-          badge: "غير مؤكد",
-          accent: "#475569",
-          title: "أنباء غير مؤكدة حول مشروع فيلم جديد",
-          meta: "تسريب • بانتظار التأكيد الرسمي",
-          image: svgPoster(
-            "RUMOR / LEAK",
-            "UNCONFIRMED SOURCE",
-            "#111827",
-            "#374151",
-            "#9ca3af",
-          ),
-          extraSlides: [],
-        },
+          image: svgPoster("DELAYED", "EPISODE 12", "#292524", "#78350f", "#fbbf24"),
+          details: ["الموعد الجديد: الأسبوع القادم", "اعتذار رسمي من الاستوديو"] },
+        { label: "فيلم", badge: "فيلم أنمي", accent: "#9333ea",
+          title: "الإعلان عن فيلم جديد والعرض التشويقي الأول متاح الآن",
+          meta: "إعلان رسمي • قريبًا في السينما",
+          image: svgPoster("THE MOVIE", "OFFICIAL PV", "#0f172a", "#581c87", "#c084fc"),
+          details: ["العرض في السينما أولًا", "تفاصيل الطاقم قريبًا"] },
       ];
 
       const controlsEl = document.getElementById("controls");
       const gridEl = document.getElementById("grid");
-
-      function makeCoverSlide(item) {
-        const titleSize = item.title.length > 55 ? "58px" : "74px";
-        const bgStyle = item.image
-          ? `background-image: url('${item.image}');`
-          : "";
-        return `
-        <div class="slide-wrap">
-          <div class="slide">
-            <div class="cover-bg" style="${bgStyle}"></div>
-            <div class="cover-overlay">
-              <div class="top-bar">
-                <img class="logo" src="./assets/pictures/aniscoop_noB.png" alt="AniScoop" />
-                <div class="badge" style="background:${item.accent}">${item.badge}</div>
-              </div>
-              <div>
-                <h1 class="title" style="font-size:${titleSize}">${item.title}</h1>
-                <p class="meta">${item.meta}</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-      }
-
-      function makeRawSlide(item) {
-        return `
-        <div class="slide-wrap">
-          <div class="slide">
-            <div class="raw-box">
-              <img src="${item.image}" alt="Raw" onerror="this.replaceWith('الصورة الخام تظهر هنا بدون إضافات (${item.image})')" />
-            </div>
-          </div>
-        </div>
-      `;
-      }
-
-      function makeExtraSlide(item, extra) {
-        return `
-        <div class="slide-wrap">
-          <div class="slide">
-            <div class="cover-overlay" style="background:#121622;">
-              <div class="top-bar">
-                <img class="logo" src="./assets/pictures/aniscoop_noB.png" alt="AniScoop" />
-                <div class="badge" style="background:${item.accent}">${extra.badge}</div>
-              </div>
-              <div>
-                <h2 class="title" style="font-size:64px">${extra.title}</h2>
-                <p class="meta">${extra.meta}</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-      }
+      const logo = `<div class="logo-chip"><img src="./assets/pictures/aniscoop_noB.png" alt="AniScoop"></div>`;
 
       function render(index) {
-        [...controlsEl.children].forEach((btn, i) =>
-          btn.classList.toggle("active", i === index),
-        );
-        const item = NEWS_SAMPLES[index];
-        const slides = [
-          makeCoverSlide(item),
-          makeRawSlide(item),
-          ...item.extraSlides.map((ex) => makeExtraSlide(item, ex)),
-        ];
-        gridEl.innerHTML = slides.join("");
+        [...controlsEl.children].forEach((b, i) =>
+          b.classList.toggle("active", i === index));
+        const item = SAMPLES[index];
+        const total = 3;
+        gridEl.innerHTML = `
+        <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
+          <div class="cover-bg" style="background-image:url('${item.image}')"></div>
+          <div class="cover-overlay">
+            <div class="top-bar">${logo}<div class="badge" style="background:${item.accent}">${item.badge}</div></div>
+            <div class="headline"><h1 class="title">${item.title}</h1><p class="meta">${item.meta}</p></div>
+          </div><div class="counter">1 / ${total}</div>
+        </div></div>
+        <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
+          <div class="full-wrap"><img src="${item.image}" alt=""></div>
+          <div class="cover-overlay" style="background:none;padding:44px 48px">
+            <div class="top-bar">${logo}<div class="badge" style="background:${item.accent}">الصورة كاملة</div></div><div></div>
+          </div><div class="counter">2 / ${total}</div>
+        </div></div>
+        <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
+          <div class="details">
+            <div class="top-bar" style="margin:-196px -24px 60px">${logo}<div class="badge" style="background:${item.accent}">أهم التفاصيل</div></div>
+            <h2>${item.title}</h2><div class="rule"></div>
+            <ul>${item.details.map(d => `<li>${d}</li>`).join("")}</ul>
+          </div><div class="counter">3 / ${total}</div>
+        </div></div>`;
       }
 
-      NEWS_SAMPLES.forEach((item, idx) => {
+      SAMPLES.forEach((item, i) => {
         const btn = document.createElement("button");
         btn.textContent = item.label;
-        btn.onclick = () => render(idx);
+        btn.onclick = () => render(i);
         controlsEl.appendChild(btn);
       });
-
       render(0);
     </script>
   </body>

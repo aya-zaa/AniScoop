@@ -1,101 +1,205 @@
-# 🎌 AniScoop — Automated Anime News Bot
+<div align="center">
+
+<img src="assets/pictures/aniscoop_noB.png" alt="AniScoop" width="220">
+
+# 🎌 AniScoop
+
+### أخبار الأنمي بالعربية… أولًا بأول، بتصميم يليق بها
+
+**AniScoop** بوت نشر آلي يجمع أهم أخبار الأنمي والتريلرات الرسمية من مصادر موثوقة،
+يختار ما يهم الجمهور فعلًا، يكتب الخبر بعربية احترافية، يصمّمه في صور جميلة،
+ثم ينشره على **Telegram** و**Instagram** — دون سيرفر ودون تدخل يدوي.
+
+![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![Telegram](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)
+![Instagram](https://img.shields.io/badge/Instagram-Graph%20API-E4405F?logo=instagram&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Automated-2088FF?logo=githubactions&logoColor=white)
+
+</div>
 
 ---
 
-## 🌟 About AniScoop
+## ✨ ماذا يفعل AniScoop؟
 
-**AniScoop** is an autonomous, anime-focused news bot designed to keep Arabic anime communities updated around the clock. It monitors major global anime sources (**Anime News Network** & **Crunchyroll**), uses **Groq AI** to write accurate, hallucination-free Arabic posts, screens every image for family-friendly safety, and publishes smartly to **Telegram** and **Instagram** with zero hosting costs.
-
----
-
-## ⚡ Key Features
-
-* 📡 **Automated News Gathering:** Monitors global RSS feeds and extracts full article text (skipping low-content items to prevent AI hallucinations).
-* 🧠 **AI Editorial Engine (Groq):** Detects duplicates, classifies updates (`رسمي` · `إشاعة / غير رسمي` · `تأكيد / تحديث`), flags breaking stories (`is_urgent`), and crafts clean Arabic posts strictly from the source text.
-* 🛡️ **Family-Friendly Vision Filter:** Searches RSS, article pages, and **Jikan API (MyAnimeList)** for candidate visuals, then inspects them via Groq Vision AI before publishing.
-* ⏱️ **Smart Priority Scheduling:**
-* **Channel Publishing (Open):** Automatically publishes available news to Telegram & Instagram with **no daily cap**, respecting clean gaps:
-* **Breaking / Urgent News:** `3-minute` minimum gap (`URGENT_GAP_SECONDS = 180`).
-* **Normal News:** `90-minute` minimum gap (`NORMAL_GAP_SECONDS = 5400`).
-
-
-
-
-* 📩 **Admin Draft Workflow (Capped at 2/day):** During waiting periods, sends up to **2 drafts per day** (`MAX_ADMIN_DRAFTS_PER_DAY = 2`) to the admin chat (`ADMIN_CHAT_ID`) for manual review/scheduling. Once delivered, drafts are removed from the auto-publish queue and logged separately so they never affect channel gap timing or get double-posted.
-* 🔁 **Fault-Tolerant Delivery:** Queue items are removed **only after** confirmed Telegram delivery. Failed sends stay queued with up to **3 retries** (`MAX_RETRIES = 3`) before being marked `failed`, backed by structured Python `logging`.
-* 📊 **Independent Cross-Platform Tracking:** Records `tg_published` and `ig_published` status separately inside `anime_history.json`, along with `source_excerpt` inside `anime_queue.json`.
-* ☁️ **Zero-Server Deployment:** Runs automatically every **10 minutes** via **GitHub Actions** (`RUN_ONCE=true`), committing state back to the repo safely.
+| | |
+|---|---|
+| 📰 **أخبار مختارة بعناية** | يراقب مصادر أنمي موثوقة، ويقدّم أخبار الأنميات المشهورة والرائجة على غيرها — لا ينشر أي خبر وخلاص. |
+| 🎨 **كاروسيل مصمّم** | كل خبر يتحول إلى صورتين أو ثلاث بقياس 1080×1350: غلاف بالعنوان، ثم الصورة كاملة دون قص، ثم أهم التفاصيل حسب الموضوع. |
+| 🎬 **تريلرات مترجمة** | يلتقط العروض التشويقية الرسمية من قنوات الاستوديوهات، يترجمها إلى العربية ويحرق الترجمة في الفيديو. |
+| 📱 **نشر مزدوج** | نفس الكاروسيل المصمّم على Telegram وInstagram، وفيديوهات Reels بإطار 9:16 أنيق. |
+| 🛡️ **فلتر عائلي** | كل صورة وكل لقطة فيديو تُفحص بالذكاء الاصطناعي قبل النشر. |
+| ☁️ **بلا سيرفر** | يعمل كاملًا عبر GitHub Actions في أوقات ذروة الجمهور. |
 
 ---
 
-## 🔄 How It Works
+## 📰 خط الأخبار
 
-1. **Trigger:** GitHub Actions wakes the bot every **10 minutes** (`.github/workflows/bot.yml`).
-2. **Collect & Analyze:** `collect_news_to_queue()` pulls unseen articles, extracts full text, runs Groq AI analysis + `is_urgent` detection, selects a safe image, and appends valid items to `anime_queue.json` (`queue_state: "pending"`).
-3. **Schedule & Route:** `process_queue()` picks the highest-priority pending item (urgent first, otherwise oldest) and checks the time elapsed since the last **real channel post**:
-* **Waiting gap active:** Sends a draft to `ADMIN_CHAT_ID` (if under `2/day`), removes it from the queue, and logs it as `أُرسل للأدمن`.
-* **Gap elapsed:** Publishes to **Telegram**, then **Instagram** (if configured), updates `anime_history.json` with independent status flags, and pops the item from `anime_queue.json` only after Telegram succeeds.
+```mermaid
+flowchart LR
+    A[مصادر RSS] --> B[تقييم أولي<br/>مشهور؟ رائج؟ مهم؟]
+    B --> C[تحليل وكتابة عربية<br/>Groq + OpenRouter]
+    C --> D[اختيار أكبر صورة آمنة]
+    D --> E[تصميم الكاروسيل<br/>1080×1350 JPEG]
+    E --> F[Telegram]
+    E --> G[Instagram Carousel]
+```
 
+**المصادر الأساسية:** Anime News Network (أخبار فقط) · Crunchyroll · Anime Corner · MyAnimeList News
 
-4. **Persist:** Updated `anime_history.json` and `anime_queue.json` are committed back to the repository automatically.
+**مصادر مساندة بوزن أقل وفلترة صارمة:** ComicBook Anime · Siliconera Anime · Anime Herald
+
+**كيف يختار الخبر؟** لا يكفي أن يكون الخبر جديدًا. كل خبر يحصل على درجة نهائية تجمع:
+
+- 🔥 **الحماس (hype):** موسم جديد؟ فيلم؟ إعلان منتظر؟ تأجيل؟
+- 💜 **الشعبية:** هل يعرف الجمهور العربي هذا الأنمي ويحبه؟
+- 📈 **الرواج الآن:** مطابقة مع قائمة الرائج في AniList وMyAnimeList.
+- 🗞️ **ثقة المصدر وحداثة الخبر.**
+
+الأخبار القوية تُنشر أولًا دائمًا. الأخبار المتوسطة تبقى «احتياطية» ولا تُنشر إلا إذا مرّت ساعات دون خبر أهم، وأخبار البضائع والتصنيفات والمقابلات تُستبعد من البداية. الأخبار المكررة من مصادر مختلفة تُكتشف وتُدمج، والأخبار القديمة تنتهي صلاحيتها بدل أن تُنشر متأخرة.
+
+**النص:** عنوان عربي قوي، مقدمة مشوّقة، نقاط بالحقائق المؤكدة فقط (التاريخ، الاستوديو، المنصة، الطاقم)، وسؤال يفتح النقاش مع المتابعين — دون اختراع أي معلومة، ومع وسم الإشاعات بوضوح بأنها غير مؤكدة.
+
+### 🎨 تصميم الكاروسيل
+
+1. **الغلاف:** الصورة تملأ الإطار كخلفية، وفوقها عنوان الخبر بخط Alexandria العريض، مع شارة نوع الخبر (موسم جديد، فيلم، تأجيل، عاجل…) وشعار AniScoop.
+2. **الصورة كاملة:** البوستر أو الصورة الرسمية كما هي، دون أي قص، على خلفية ضبابية أنيقة.
+3. **أهم التفاصيل** *(عند الحاجة)*: الحقائق الأساسية في نقاط واضحة.
+
+الصور تُرفع جودتها تلقائيًا: يبحث البوت عن النسخة الأصلية كاملة الحجم بدل المصغّرات، ويختار أكبر صورة تجتاز الفلتر العائلي، ثم يصدّر بجودة JPEG عالية وقياس Instagram المثالي.
+
+> **قاعدة ثابتة:** لا يُنشر خبر بأقل من صورتين أبدًا، ولا يسقط Instagram أبدًا إلى صورة واحدة بلا تصميم. إذا تعذّرت استضافة السلايدات، يبقى الخبر في الطابور وتُعاد محاولة Instagram في الدورة التالية مع تنبيه للأدمن.
 
 ---
 
-## 🛠️ Tech Stack
+## 🎬 خط التريلرات
 
-| Layer | Technology |
-| --- | --- |
-| **Core** | Python 3.11, `asyncio`, `logging` |
-| **AI & Safety** | Groq API (Text & Vision models) |
-| **Sources & Media** | Feedparser (RSS), BeautifulSoup4, Jikan API (MyAnimeList) |
-| **Publishing** | Telegram Bot API, Meta Graph API (Instagram) |
-| **Automation & State** | GitHub Actions, JSON persistence |
+يراقب AniScoop قنوات يوتيوب الرسمية: **Crunchyroll · Netflix Anime · Aniplex USA · TOHO animation · MAPPA · KADOKAWA Anime · ufotable · Bandai Namco Filmworks · Wit Studio · Toei Animation** — ويلتقط فقط الـTrailer والـTeaser والـPV الرسمية.
+
+- 🌐 **ترجمة عربية** محروقة في الفيديو (رسمية إن وُجدت، أو مترجمة آليًا من الإنجليزية).
+- 🛡️ **فحص سلامة** للصورة المصغّرة ولقطات من الفيديو قبل النشر.
+- ✈️ **Telegram:** الفيديو بإطاره الأصلي وبأعلى جودة ممكنة، وتحته شرح ما هذا الفيديو ومصدره.
+- 📸 **Instagram Reels:** إطار 1080×1920 بخلفية سوداء؛ اسم الأنمي ونوع الإعلان مكتوبان في الشريط الأسود **فوق** الفيديو، والشعار في الشريط **تحته** — النص لا يغطي الفيديو أبدًا، والترجمة تبقى على الفيديو نفسه.
 
 ---
 
-## 🚀 Quick Start (Local)
+## ⏰ أوقات النشر
 
-1. **Clone the repository**
+يعمل البوت في أوقات ذروة الجمهور العربي والجزائري (**Africa/Algiers**):
+
+| الوقت | | الوقت | |
+|---|---|---|---|
+| **12:30** | استراحة الغداء | **21:00** | ذروة المساء |
+| **15:30** | بعد الظهر | **22:45** | سهرة الأنمي |
+| **18:30** | بداية المساء | | |
+
+- الأخبار: حتى **4 منشورات يوميًا**، بفاصل ساعتين ونصف على الأقل (الأخبار العاجلة تتجاوز الفاصل).
+- التريلرات: حتى **3 يوميًا**، بفاصل 3 ساعات، بين 12:00 و23:00.
+- الجدولة داخل GitHub Actions نفسها — لا حاجة لأي خدمة خارجية.
+
+---
+
+## 🛠️ التقنيات
+
+| الطبقة | التقنية |
+|---|---|
+| اللغة | Python 3.11 |
+| الذكاء الاصطناعي | Groq (نص + رؤية) مع OpenRouter كبديل تلقائي |
+| المصادر | RSS · AniList · Jikan (MyAnimeList) · YouTube عبر yt-dlp |
+| التصميم | Pillow بخط Alexandria — رسم عربي RTL كامل |
+| الفيديو | ffmpeg (ترجمة محروقة، إطار Reels، جودة عالية) |
+| النشر | Telegram Bot API · Instagram Graph API |
+| التشغيل | GitHub Actions + حالة محفوظة في Actions cache خارج المستودع |
+
+---
+
+## 🚀 التشغيل
+
+### 1. التثبيت
+
 ```bash
 git clone https://github.com/aya-zaa/AniScoop.git
 cd AniScoop
-
+pip install -r requirements.txt -r requirements-trailers.txt
 ```
 
+يحتاج خط التريلرات أيضًا إلى `ffmpeg` مثبّتًا على الجهاز.
 
-2. **Install dependencies**
-```bash
-pip install -r requirements.txt
+### 2. الأسرار
 
-```
+أنشئ ملف `.env` محليًا، أو أضفها في **Settings → Secrets and variables → Actions** عند التشغيل على GitHub:
 
-
-3. **Configure `.env`**
 ```env
-TELEGRAM_BOT_TOKEN=your_bot_token
-TELEGRAM_CHANNEL_ID=your_channel_id
-ADMIN_CHAT_ID=your_admin_chat_id
-GROQ_API_KEY=your_groq_api_key
-IG_USER_ID=your_instagram_user_id
-IG_ACCESS_TOKEN=your_instagram_access_token
-
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHANNEL_ID=...
+ADMIN_CHAT_ID=...
+GROQ_API_KEY=...
+OPENROUTER_API_KEY=...
+IG_USER_ID=...
+IG_ACCESS_TOKEN=...
 ```
 
+اختياريًا، لاستضافة سلايدات Instagram على Cloudinary (وإلا تُستضاف مؤقتًا خارج GitHub تلقائيًا):
 
-4. **Run the bot**
+```env
+CLOUDINARY_CLOUD_NAME=...
+CLOUDINARY_API_KEY=...
+CLOUDINARY_API_SECRET=...
+```
+
+> ⚠️ لا تضع الأسرار الحقيقية في الكود ولا في هذا الملف أبدًا.
+
+### 3. التشغيل
+
 ```bash
-python main.py
-
+python main.py --dry-run     # جمع وتحليل ورندر واستضافة سلايدات، دون نشر ودون حفظ حالة
+python main.py               # دورة أخبار كاملة
+python trailers.py --dry-run # تجربة التريلرات دون نشر
+python trailers.py           # دورة تريلرات كاملة
 ```
 
+على GitHub Actions يعمل كل شيء تلقائيًا حسب الجدول أعلاه، ويمكن تشغيله يدويًا من تبويب **Actions**.
 
+### كيف تصل السلايدات إلى Instagram؟
+
+Instagram يشترط روابط صور عامة بصيغة JPEG. يرفع البوت السلايدات إلى Cloudinary إن ضُبطت أسراره، وإلا إلى استضافة مؤقتة خارج GitHub (Litterbox ثم Uguu وCatbox وtmpfiles كبدائل)، يتحقق أنها أصبحت متاحة فعلًا كصور JPEG، ثم ينشر الكاروسيل كاملًا. السلايدات لا تُحفظ أبدًا داخل هذا المستودع، وحالة البوت (الطوابير والسجلات) تُحفظ في GitHub Actions cache لا في المستودع — المستودع للكود فقط. إذا فشلت الاستضافة يبقى الخبر في الانتظار لإعادة المحاولة بدل نشر صورة ناقصة.
+
+---
+
+## 📂 بنية المشروع
+
+```text
+AniScoop/
+├── main.py                 # خط الأخبار: جمع، تقييم، كتابة، نشر
+├── trailers.py             # خط التريلرات: يوتيوب، ترجمة، Reels
+├── media_builder.py        # تصميم كاروسيل الأخبار (1080×1350)
+├── preview.html            # معاينة بصرية لتصميم السلايدات
+├── trailer_sources.json    # قنوات يوتيوب الرسمية المراقبة
+├── assets/
+│   ├── fonts/              # خط Alexandria
+│   └── pictures/           # شعار AniScoop
+├── .gitignore              # يمنع الحالة والسلايدات والأسرار من دخول المستودع
+└── .github/workflows/
+    └── bot.yml             # الجدولة والتشغيل الآلي
+```
 
 ---
 
-## 🔐 Deployment (GitHub Actions)
+## 🛡️ الأمان والجودة
 
-1. Go to **Settings → Secrets and variables → Actions** in your repository.
-2. Add the environment variables above as **Repository secrets**.
-3. Open the **Actions** tab, choose **AniScoop Auto Publisher**, and click **Run workflow**.
+- فلتر رؤية عائلي لكل صورة خبر ولكل تريلر قبل النشر.
+- لا حقائق مخترعة: النص يُبنى من نص المقال/وصف الفيديو فقط.
+- الإشاعات موسومة بوضوح، والمصدر مذكور في كل منشور.
+- إعادة محاولات ذكية عند فشل أي منصة، وتنبيه فوري للأدمن عند تعطل Instagram.
+- الأسرار في متغيرات البيئة فقط، ولا تظهر في الكود أو السجلات.
 
 ---
+
+<div align="center">
+
+صُنع بحب للأنمي والجمهور العربي 💜
+
+**AniScoop — Your Anime Source**
+
+بواسطة [آية زعنوني](https://github.com/aya-zaa)
+
+</div>

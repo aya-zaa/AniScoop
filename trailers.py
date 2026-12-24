@@ -62,12 +62,12 @@ TIMEZONE = os.getenv("TRAILER_TIMEZONE", "Africa/Algiers")
 MIN_GAP_SECONDS = int(_env_float("TRAILER_MIN_GAP_HOURS", 3) * 3600)
 GAP_SLACK_SECONDS = 15 * 60
 MAX_PER_DAY = _env_int("TRAILER_MAX_PER_DAY", 3)
-ACTIVE_START_HOUR = _env_int("TRAILER_ACTIVE_START", 10)
+ACTIVE_START_HOUR = _env_int("TRAILER_ACTIVE_START", 12)
 ACTIVE_END_HOUR = _env_int("TRAILER_ACTIVE_END", 23)
 QUEUE_MAX = 12
 ITEM_TTL_HOURS = 24 * 7
 STALE_PRIORITY_HOURS = 24
-SCAN_PER_SOURCE = 15
+SCAN_PER_SOURCE = 10
 MAX_PUBLISH_ATTEMPTS_PER_RUN = 2
 MAX_RETRIES = 3
 HISTORY_KEEP = 300
@@ -96,9 +96,9 @@ DEFAULT_SOURCES = [
 HASHTAGS = "#أنمي #تريلر #AniScoop #AnimeTrailer"
 
 SUB_STYLE = (
-    "FontName=Noto Sans Arabic,FontSize=16,PrimaryColour=&H00FFFFFF,"
+    "FontName=Noto Sans Arabic,FontSize=19,Bold=1,PrimaryColour=&H00FFFFFF,"
     "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,"
-    "Outline=1.6,Shadow=0,Alignment=2,MarginV=16"
+    "Outline=1.8,Shadow=0,Alignment=2,MarginV=22"
 )
 
 TRAILER_RE = re.compile(
@@ -235,19 +235,43 @@ def groq_client():
     return _groq
 
 
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_TEXT_MODELS = [
+    m.strip() for m in os.getenv(
+        "OPENROUTER_TEXT_MODELS",
+        "openrouter/free,meta-llama/llama-3.3-70b-instruct:free,"
+        "qwen/qwen3-next-80b-a3b-instruct:free").split(",") if m.strip()
+]
+
+
 def llm(prompt, max_tokens=2000):
+    """Groq first, OpenRouter as fallback (same policy as main.py)."""
     last = None
-    for model in TEXT_MODELS:
-        try:
-            r = groq_client().chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=max_tokens,
-            )
-            return r.choices[0].message.content.strip()
-        except Exception as e:
-            last = e
-            logger.warning(f"Model {model} failed: {e}")
+    providers = [("Groq", groq_client, TEXT_MODELS)]
+    if OPENROUTER_API_KEY:
+        def _openrouter():
+            from openai import OpenAI
+            return OpenAI(base_url="https://openrouter.ai/api/v1",
+                          api_key=OPENROUTER_API_KEY,
+                          default_headers={
+                              "HTTP-Referer": "https://github.com/aya-zaa/AniScoop",
+                              "X-Title": "AniScoop"})
+        providers.append(("OpenRouter", _openrouter, OPENROUTER_TEXT_MODELS))
+    for provider_name, make_client, models in providers:
+        for model in models:
+            try:
+                r = make_client().chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=max_tokens,
+                )
+                content = (r.choices[0].message.content or "").strip()
+                if content:
+                    return content
+                raise ValueError("empty response")
+            except Exception as e:
+                last = e
+                logger.warning(f"{provider_name} model {model} failed: {e}")
     raise RuntimeError(f"All text models failed: {last}")
 
 
@@ -364,7 +388,8 @@ Return ONLY a valid JSON object with this exact schema:
 
 {{
   "should_publish": true or false,
-  "kind": "تريلر رسمي" or "عرض تشويقي" or "إعلان رسمي",
+  "kind": "تريلر رسمي" or "عرض تشويقي" or "إعلان ترويجي" or "إعلان رسمي",
+  "popularity_score": 1 to 10 integer,
   "hype_score": 1 to 10 integer,
   "title_ar": "Catchy, concise Arabic title WITHOUT brackets or kind labels. Keep the anime's official English/romaji name in Latin letters.",
   "post_text": "Crisp Arabic post (40 to 80 words): 1 short hook sentence, then 2 to 4 bullet points with '• ' for confirmed facts ONLY (release date, studio, platform, cast, theme song), separated by blank lines (\\n\\n), ending with 1 short Arabic engagement question. No URLs."
@@ -373,7 +398,7 @@ Return ONLY a valid JSON object with this exact schema:
 STRICT RULES:
 1. should_publish = true ONLY for official trailers / teasers / PVs / announcement trailers of an anime series, season, or film.
 2. should_publish = false for: episodes, clips, openings/endings, reactions, reviews, recaps, interviews, event streams, merchandise, game-only or non-anime content, dubs, or an exact re-upload of the SAME trailer already listed below.
-3. hype_score (integer 1 to 10): 9-10 = massive global franchise/sequel/film; 6-8 = popular seasonal anime or well-known studio; 4-5 = mid/standard anime; 1-3 = very obscure/minor project.
+3. hype_score (integer 1 to 10): 9-10 = massive global franchise/sequel/film; 6-8 = popular seasonal anime or well-known studio; 4-5 = mid/standard anime; 1-3 = very obscure/minor project. popularity_score mirrors how many Arabic fans know and love this title. A trailer for a beloved franchise always outranks an obscure one.
 4. Only state facts present in the title/description below. NEVER invent dates, studios, cast, or plot. Omit missing details silently.
 5. Write "title_ar" and "post_text" in Arabic.
 
@@ -382,6 +407,7 @@ Recently published trailers:
 
 Video:
 Channel: {meta.get('channel') or meta.get('uploader') or ''}
+Views so far: {meta.get('view_count') or 'unknown'}
 Title: {meta.get('title', '')}
 Description: {description}
 """
@@ -516,44 +542,151 @@ def _find_arabic_font():
     return None
 
 
-def encode_tg(workdir, src, srt, crf=26, max_h=720):
+def encode_tg(workdir, src, srt, crf=20, max_h=1080):
+    """Telegram version: original framing, best quality under the size cap."""
     out = "tg.mp4"
-    vf = f"scale=-2:'min({max_h},trunc(ih/2)*2)'{_sub_filter(srt)}"
+    vf = f"scale=-2:'min({max_h},trunc(ih/2)*2)':flags=lanczos{_sub_filter(srt)},setsar=1"
     run_cmd([
         "ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-movflags", "+faststart", out,
+        "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
+        "-crf", str(crf), "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", out,
     ], workdir)
     return os.path.join(workdir, out)
 
 
-def encode_ig(workdir, src, srt, vertical=True, crf=24, pad_black=False, out="ig.mp4", header_text=""):
-    font_path = _find_arabic_font()
-    header_clean = _escape_drawtext(header_text[:90])
+def _make_reel_overlay(workdir, kind, title_ar):
+    """Transparent 1080x1920 overlay: badge + title in the top black band,
+    AniScoop branding in the bottom black band. Nothing covers the video."""
+    from PIL import Image, ImageDraw, ImageFont
+    base = os.path.dirname(os.path.abspath(__file__))
+    def font(size, weight="ExtraBold"):
+        for name in (f"Alexandria-{weight}.ttf", "Alexandria-Bold.ttf"):
+            path = os.path.join(base, "assets", "fonts", name)
+            if os.path.exists(path):
+                return ImageFont.truetype(path, size)
+        for fallback in ("/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+                         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+            if os.path.exists(fallback):
+                return ImageFont.truetype(fallback, size)
+        return ImageFont.load_default(size=size)
 
-    if pad_black or vertical:
-        # إطار 9:16 بخلفية سوداء كاملة مع نص تعريفي خارج إطار الفيديو (أعلى/أسفل)
-        vf = (
-            "scale=1080:1440:force_original_aspect_ratio=decrease:force_divisible_by=2"
-            f"{_sub_filter(srt)},"
-            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
-        )
-        if header_clean and font_path:
-            vf += (
-                f",drawtext=fontfile='{font_path}':text='{header_clean}':"
-                "fontcolor=white:fontsize=38:x=(w-text_w)/2:y=110:box=1:boxcolor=black@0.0:boxborderw=8"
-                f",drawtext=fontfile='{font_path}':text='AniScoop':"
-                "fontcolor=#e11d48:fontsize=32:x=(w-text_w)/2:y=1760"
-            )
-        vf += ",format=yuv420p"
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-vf", vf]
-    else:
-        vf = f"scale=-2:'min(1080,trunc(ih/2)*2)'{_sub_filter(srt)}"
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-vf", vf]
+    img = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    accent = (225, 29, 72, 255)
 
+    # Kind badge, centred in the top band.
+    badge_font = font(40, "Bold")
+    badge_text = (kind or "إعلان ترويجي").strip()
+    bw = int(draw.textlength(badge_text, font=badge_font,
+                             direction="rtl", language="ar")) + 72
+    draw.rounded_rectangle([(1080 - bw) // 2, 84, (1080 + bw) // 2, 164],
+                           radius=40, fill=accent)
+    draw.text((540, 126), badge_text, font=badge_font, fill=(255, 255, 255, 255),
+              anchor="mm", direction="rtl", language="ar")
+
+    # Title, wrapped and centred under the badge (still in the black band).
+    title = re.sub(r"\s+", " ", (title_ar or "")).strip()
+    for size in (58, 52, 46, 40):
+        title_font = font(size)
+        raw_words = title.split()
+        words = []
+        for word in raw_words:
+            if words and re.fullmatch(r"[A-Za-z0-9:'.-]+", word) \
+                    and re.fullmatch(r"[A-Za-z0-9:'.-]+", words[-1].split()[-1]):
+                words[-1] = f"{words[-1]} {word}"
+            else:
+                words.append(word)
+        lines, current = [], ""
+        for word in words:
+            trial = f"{current} {word}".strip()
+            if current and draw.textlength(trial, font=title_font,
+                                           direction="rtl", language="ar") > 920:
+                lines.append(current)
+                current = word
+            else:
+                current = trial
+        if current:
+            lines.append(current)
+        if len(lines) <= 3 or size == 40:
+            break
+    y = 196
+    for line in lines[:3]:
+        draw.text((540, y), line, font=title_font, fill=(255, 255, 255, 255),
+                  anchor="ma", direction="rtl", language="ar",
+                  stroke_width=2, stroke_fill=(0, 0, 0, 180))
+        y += int(size * 1.35)
+
+    # Bottom band: logo chip + tagline.
+    logo_path = os.path.join(base, "assets", "pictures", "aniscoop_noB.png")
+    chip_h, chip_y = 104, 1920 - 104 - 150
+    try:
+        logo = Image.open(logo_path).convert("RGBA")
+        bbox = logo.getchannel("A").getbbox()
+        if bbox:
+            logo = logo.crop(bbox)
+        inner_h = chip_h - 20
+        inner_w = int(inner_h * logo.width / logo.height)
+        chip_w = inner_w + 48
+        draw.rounded_rectangle([(1080 - chip_w) // 2, chip_y,
+                                (1080 + chip_w) // 2, chip_y + chip_h],
+                               radius=chip_h // 2, fill=(255, 255, 255, 238))
+        img.paste(logo.resize((inner_w, inner_h), Image.LANCZOS),
+                  ((1080 - inner_w) // 2, chip_y + 10),
+                  logo.resize((inner_w, inner_h), Image.LANCZOS))
+    except Exception:
+        draw.text((540, chip_y + chip_h // 2), "AniScoop", font=font(52),
+                  fill=(225, 29, 72, 255), anchor="mm")
+    draw.text((540, 1920 - 118), "أخبار الأنمي بالعربية • AniScoop",
+              font=font(38, "Bold"), fill=(203, 213, 225, 255), anchor="ma",
+              direction="rtl", language="ar")
+    path = os.path.join(workdir, "reel_overlay.png")
+    img.save(path)
+    return path
+
+
+def _has_audio_stream(workdir, src):
+    try:
+        out = run_cmd(["ffprobe", "-v", "error", "-select_streams", "a",
+                       "-show_entries", "stream=index", "-of", "csv=p=0", src],
+                      workdir)
+        return bool(out.strip())
+    except Exception:
+        return True
+
+
+def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
+              out="ig.mp4", header_text="", kind="", title_ar=""):
+    """Instagram Reel: 1080x1920, black bands, descriptive text in the bands
+    (never over the video), Arabic subtitles burned on the video itself,
+    H.264 High/yuv420p/30fps/AAC 48kHz/faststart per Meta's spec."""
+    if not title_ar and header_text:
+        parts = header_text.split("—", 1)
+        kind = kind or parts[0].strip()
+        title_ar = parts[1].strip() if len(parts) > 1 else header_text
+    overlay = _make_reel_overlay(workdir, kind, title_ar)
+    # Fit the video between the header/footer bands (max height 1400),
+    # burn subtitles on the video, pad to 9:16 black, then overlay text.
+    fc = (
+        "[0:v]scale=1080:1400:force_original_aspect_ratio=decrease"
+        ":force_divisible_by=2:flags=lanczos"
+        f"{_sub_filter(srt)},"
+        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,"
+        "fps=30,setsar=1[bg];[bg][1:v]overlay=0:0,format=yuv420p[v]"
+    )
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-i", overlay]
+    if _has_audio_stream(workdir, src):
+        cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a:0"]
+    else:  # Instagram rejects silent reels; add a silent AAC track.
+        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-filter_complex", fc, "-map", "[v]", "-map", "2:a", "-shortest"]
     cmd += [
-        "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
-        "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+        "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
+        "-level", "4.1", "-crf", str(crf), "-maxrate", "12M", "-bufsize", "24M",
+        "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+        "-pix_fmt", "yuv420p", "-r", "30",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", out,
     ]
     run_cmd(cmd, workdir)
@@ -624,22 +757,21 @@ def prepare_media(item, workdir, need_tg, need_ig, pad_black=False):
     media = Media(width=w, height=h, duration=dur, subs_used=used, src_name=src, srt_name=srt)
 
     if need_tg:
-        crf, max_h = 26, 720
-        for _ in range(3):
+        crf, max_h = 20, 1080
+        for _ in range(4):
             media.tg_path = encode_tg(workdir, src, srt, crf=crf, max_h=max_h)
             if os.path.getsize(media.tg_path) <= TG_MAX_BYTES:
                 break
-            crf, max_h = crf + 4, max(480, max_h - 120)
+            crf, max_h = crf + 3, max(540, max_h - 180)
         else:
             raise TransientError("video still above Telegram size limit")
-        out_h = min(max_h, h) if h else max_h
-        media.height = out_h
-        media.width = int(round(w * out_h / h / 2) * 2) if h else w
+        media.width, media.height, media.duration = probe(media.tg_path)
 
     if need_ig:
-        header_text = f"{item.get('kind', 'إعلان')} — {item.get('title_ar', '')}"
         media.ig_path = encode_ig(
-            workdir, src, srt, vertical=IG_VERTICAL, pad_black=True, header_text=header_text
+            workdir, src, srt, vertical=IG_VERTICAL, pad_black=True,
+            kind=item.get("kind", "إعلان ترويجي"),
+            title_ar=item.get("title_ar", ""),
         )
         if os.path.getsize(media.ig_path) > IG_MAX_BYTES:
             raise TransientError("reel file above Instagram size limit")
@@ -667,7 +799,12 @@ def tg_message_link(message_id):
 def build_tg_caption(item, used):
     note = sub_note(used)
     clean_title = _clean_title_ar(item.get("title_ar", ""), item.get("kind", ""))
-    parts = [f"🎬 <b>{html.escape(clean_title)}</b>", html.escape(item["post_body"])]
+    kind = item.get("kind", "إعلان ترويجي")
+    parts = [f"🎬 <b>{html.escape(clean_title)}</b>",
+             f"<i>{html.escape(kind)}</i>",
+             html.escape(item["post_body"])]
+    if item.get("source"):
+        parts.append(f"📺 المصدر: {html.escape(item['source'])}")
     if note:
         parts.append(note)
     parts.append(HASHTAGS)
@@ -756,40 +893,83 @@ def _ig_publish_container(container_id):
     return ("id" in r), r
 
 
-def ig_publish_reel(path, caption):
+def _probe_video_specs(path):
     try:
-        r1 = requests.post(
-            f"{_ig_base()}/{IG_USER_ID}/media",
-            data={"media_type": "REELS", "upload_type": "resumable", "caption": caption,
-                  "share_to_feed": "true", "access_token": IG_ACCESS_TOKEN},
-            timeout=60,
-        ).json()
-        cid = r1.get("id")
-        if not cid:
-            return False, {"stage": "create_container", "response": r1}
-        uri = r1.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{cid}"
-
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            up = requests.post(
-                uri,
-                headers={"Authorization": f"OAuth {IG_ACCESS_TOKEN}", "offset": "0", "file_size": str(size)},
-                data=f, timeout=900,
-            )
-        try:
-            up_json = up.json()
-        except ValueError:
-            up_json = {"http_status": up.status_code, "body": up.text[:300]}
-        if up.status_code >= 400 or "error" in up_json or not up_json.get("success", True):
-            return False, {"stage": "upload", "response": up_json}
-
-        ok, status = _ig_wait_finished(cid)
-        if not ok:
-            return False, {"stage": "processing", "response": status}
-        ok, res = _ig_publish_container(cid)
-        return ok, {"stage": "publish", "response": res}
+        out = run_cmd([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,pix_fmt,width,height,r_frame_rate"
+            ":format=duration", "-of", "json", path])
+        info = json.loads(out)
+        stream = (info.get("streams") or [{}])[0]
+        stream["duration"] = float(info.get("format", {}).get("duration", 0))
+        return stream
     except Exception as e:
-        return False, {"stage": "exception", "response": str(e)}
+        logger.warning(f"ffprobe specs failed: {e}")
+        return {}
+
+
+def ig_publish_reel(path, caption, cover_url=None):
+    """Resumable Reel upload. NOTE: share_to_feed is NOT a supported
+    parameter of the resumable flow and can get the container rejected,
+    so it is deliberately not sent."""
+    specs = _probe_video_specs(path)
+    logger.info(f"Reel specs: {specs}")
+    if specs.get("duration", 99) < 3:
+        return False, {"stage": "validate", "response": "video shorter than 3s"}
+    last = None
+    for attempt in range(1, 3):
+        try:
+            data = {"media_type": "REELS", "upload_type": "resumable",
+                    "caption": caption[:2200], "access_token": IG_ACCESS_TOKEN}
+            if cover_url:
+                data["cover_url"] = cover_url
+            else:
+                data["thumb_offset"] = "1000"
+            r1 = requests.post(f"{_ig_base()}/{IG_USER_ID}/media", data=data,
+                               timeout=60).json()
+            cid = r1.get("id")
+            if not cid:
+                last = {"stage": "create_container", "response": r1}
+                logger.warning(f"Reel container failed (attempt {attempt}): {r1}")
+                time.sleep(5)
+                continue
+            uri = r1.get("uri") or \
+                f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{cid}"
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                up = requests.post(
+                    uri,
+                    headers={"Authorization": f"OAuth {IG_ACCESS_TOKEN}",
+                             "offset": "0", "file_size": str(size),
+                             "Content-Type": "application/octet-stream",
+                             "Content-Length": str(size)},
+                    data=f, timeout=900)
+            try:
+                up_json = up.json()
+            except ValueError:
+                up_json = {"http_status": up.status_code, "body": up.text[:300]}
+            if up.status_code >= 400 or "error" in up_json \
+                    or not up_json.get("success", True):
+                last = {"stage": "upload", "response": up_json}
+                logger.warning(f"Reel upload failed (attempt {attempt}): {up_json}")
+                time.sleep(5)
+                continue
+            ok, status = _ig_wait_finished(cid)
+            if not ok:
+                last = {"stage": "processing", "response": status}
+                logger.warning(f"Reel processing failed (attempt {attempt}): {status}")
+                time.sleep(5)
+                continue
+            ok, res = _ig_publish_container(cid)
+            if ok:
+                return True, {"stage": "publish", "response": res}
+            last = {"stage": "publish", "response": res}
+            time.sleep(10)
+        except Exception as e:
+            last = {"stage": "exception", "response": str(e)}
+            logger.warning(f"Reel publish exception (attempt {attempt}): {e}")
+            time.sleep(5)
+    return False, last
 
 
 def ig_publish_image(image_url, caption):
@@ -868,6 +1048,21 @@ def collect_trailers():
                 known.add(vid)
                 continue
 
+            # Never publish an old trailer as if it were new. This also
+            # protects the first run with empty state (cache cold start)
+            # from re-posting trailers that already went out before.
+            upload_date = str(meta.get("upload_date") or "")
+            if len(upload_date) == 8 and upload_date.isdigit():
+                try:
+                    uploaded = datetime.strptime(upload_date, "%Y%m%d")
+                    max_age_days = 14 if known else 3
+                    if (datetime.now() - uploaded).days > max_age_days:
+                        history.append({"video_id": vid, "title_en": title,
+                                        "status": "تخطي - فيديو قديم"})
+                        known.add(vid)
+                        continue
+                except ValueError:
+                    pass
             dur = meta.get("duration") or 0
             if dur < MIN_VIDEO_SECONDS or dur > MAX_VIDEO_SECONDS:
                 history.append({"video_id": vid, "title_en": title, "status": "تخطي - مدة غير مناسبة"})
@@ -911,6 +1106,16 @@ def collect_trailers():
                 hype_score = max(1, min(10, int(ai.get("hype_score", 5))))
             except (TypeError, ValueError):
                 hype_score = 5
+            try:
+                popularity_score = max(1, min(10, int(ai.get("popularity_score", 5))))
+            except (TypeError, ValueError):
+                popularity_score = 5
+            if hype_score < 4 and popularity_score < 7:
+                history.append({"video_id": vid, "title_en": title,
+                                "status": f"تخطي - أولوية منخفضة ({hype_score})"})
+                known.add(vid)
+                save_history(history)
+                continue
 
             sub_mode, sub_lang = pick_sub_track(meta)
             queue.append({
@@ -921,6 +1126,7 @@ def collect_trailers():
                 "title_ar": title_ar,
                 "kind": kind,
                 "hype_score": hype_score,
+                "popularity_score": popularity_score,
                 "post_body": ai.get("post_text", ""),
                 "duration": dur,
                 "thumb_url": thumb_url,
@@ -979,13 +1185,15 @@ def can_publish_now(history, queue, now, force=False):
 def order_pending(items, now):
     rank = {"official_ar": 0, "translate_en": 1, "none": 2}
 
-    def key(it):
+    def score(it):
         queued = parse_ts(it.get("queued_at")) or now
-        stale = (now - queued).total_seconds() > STALE_PRIORITY_HOURS * 3600
-        hype = int(it.get("hype_score", 5) or 5)
-        return (0 if stale else 1, -hype, rank.get(it.get("sub_mode", "none"), 2), queued)
+        age_h = max(0.0, (now - queued).total_seconds() / 3600)
+        freshness = 2.0 if age_h <= 24 else (1.0 if age_h <= 72 else 0.0)
+        return (int(it.get("hype_score", 5) or 5)
+                + 0.6 * int(it.get("popularity_score", 5) or 5)
+                + freshness - 0.3 * rank.get(it.get("sub_mode", "none"), 2))
 
-    return sorted(items, key=key)
+    return sorted(items, key=lambda it: (-score(it), it.get("queued_at", "")))
 
 
 def _finalize(queue, history, item, status, **extra):
@@ -1092,7 +1300,8 @@ async def publish_item(item, queue, history):
         if ig_mode == "reel":
             caption = build_ig_reel_caption(item, used, tg_link)
             if media and media.ig_path:
-                ig_ok, ig_info = ig_publish_reel(media.ig_path, caption)
+                ig_ok, ig_info = ig_publish_reel(media.ig_path, caption,
+                                                 cover_url=item.get("thumb_url"))
                 ig_how = "reel_9x16"
             else:
                 ig_info = {"stage": "missing_media"}

@@ -1,12 +1,24 @@
 name: AniScoop Auto Publisher
 
-# ملاحظة: الجدولة الفعلية تأتي من cron-job.org كل 3 ساعات عبر workflow_dispatch.
-# أوقفنا cron */10 * * * * حتى لا يستنزف الموارد أو يعرّض يوتيوب للحظر كل 10 دقائق.
+# Publishing slots are chosen for the Algerian/Arab audience peak hours
+# (Africa/Algiers = UTC+1, no DST):
+#   12:30 · 15:30 · 18:30 · 21:00 · 22:45  (Algiers)
+# GitHub cron is in UTC, hence the times below. Five runs a day keep
+# YouTube scanning and AI usage modest while hitting the hours when
+# fans are actually online. Manual runs stay available for testing.
+# The repository contains code only: bot state lives in the
+# Actions cache and Instagram slides are hosted outside GitHub.
 on:
+  schedule:
+    - cron: "30 11 * * *" # 12:30 Algiers
+    - cron: "30 14 * * *" # 15:30 Algiers
+    - cron: "30 17 * * *" # 18:30 Algiers
+    - cron: "0 20 * * *"  # 21:00 Algiers
+    - cron: "45 21 * * *" # 22:45 Algiers
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "تجربة الفيديوهات فقط (بدون نشر الأخبار أو الفيديوهات وبدون حفظ)"
+        description: "ران تجريبي كامل: أخبار وفيديوهات بدون نشر وبدون حفظ حالة"
         type: boolean
         default: false
       force_trailer:
@@ -15,7 +27,7 @@ on:
         default: false
 
 permissions:
-  contents: write # لحفظ anime_*.json و trailer_*.json تلقائياً
+  contents: read # code only in the repo; state lives in the Actions cache
 
 concurrency:
   group: aniscoop-publisher
@@ -24,18 +36,30 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Restore bot state (Actions cache, not the repository)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            anime_queue.json
+            anime_history.json
+            trailer_queue.json
+            trailer_history.json
+          key: aniscoop-state-${{ github.run_id }}
+          restore-keys: |
+            aniscoop-state-
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      # yt-dlp يحتاج بيئة JavaScript لفك تحديات يوتيوب
+      # yt-dlp needs a JavaScript runtime for YouTube challenges
       - name: Set up Deno
         uses: denoland/setup-deno@v2
         with:
@@ -48,10 +72,7 @@ jobs:
 
       - name: Install dependencies
         id: deps
-        run: |
-          pip install -r requirements.txt -r requirements-trailers.txt
-          pip install playwright
-          playwright install chromium --with-deps
+        run: pip install -r requirements.txt -r requirements-trailers.txt
 
       - name: Write YouTube cookies (optional)
         env:
@@ -63,8 +84,8 @@ jobs:
           fi
 
       - name: Run AniScoop Bot (News)
-        if: ${{ inputs.dry_run != true }}
         env:
+          NEWS_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
           RUN_ONCE: "true"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
@@ -74,13 +95,16 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_API_VERSION: "v27.0"
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          PUBLIC_MEDIA_BASE_URL: "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}"
+          # Optional: if these three secrets exist, slides are hosted on
+          # Cloudinary; otherwise temporary hosting outside GitHub is used.
+          # Slides are never committed to this repository.
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
         run: python main.py
 
       - name: Run AniScoop Trailers
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
@@ -88,34 +112,36 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_API_VERSION: "v27.0"
           TRAILER_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
           TRAILER_FORCE: ${{ inputs.force_trailer == true && 'true' || 'false' }}
         run: python trailers.py
 
-      - name: Upload trailer preview (dry run only)
+      - name: Upload dry-run preview (slides + trailer frames)
         if: ${{ always() && inputs.dry_run == true }}
         uses: actions/upload-artifact@v4
         with:
-          name: trailer-preview
-          path: trailer_preview/
+          name: aniscoop-preview
+          path: |
+            trailer_preview/
+            out_slides/dry_run/
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Save history, queue, and slides back to repo
+      - name: Save bot state to Actions cache (never to the repository)
         if: ${{ always() && inputs.dry_run != true }}
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for f in anime_history.json anime_queue.json trailer_queue.json trailer_history.json out_slides; do
-            [ -e "$f" ] && git add "$f"
+          for f in anime_queue.json anime_history.json trailer_queue.json trailer_history.json; do
+            [ -e "$f" ] || echo '[]' > "$f"
           done
-          if git diff --staged --quiet; then
-            echo "No state changes."
-            exit 0
-          fi
-          git commit -m "Update AniScoop state [skip ci]"
-          for i in 1 2 3 4 5; do
-            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push && exit 0
-            sleep $((i * 3))
-          done
-          echo "Failed to push state" && exit 1
+
+      - name: Store bot state in cache
+        if: ${{ always() && inputs.dry_run != true }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            anime_queue.json
+            anime_history.json
+            trailer_queue.json
+            trailer_history.json
+          key: aniscoop-state-${{ github.run_id }}

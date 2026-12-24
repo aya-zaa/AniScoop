@@ -3,3 +3,5 @@ requests
 python-telegram-bot
 python-dotenv
 groq
+openai
+Pillow>=10.3

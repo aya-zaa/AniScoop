@@ -1,3 +1,34 @@
+# Secrets — never commit
 .env
+.env.*
+!.env.example
+*.cookies
+yt_cookies.txt
+
+# Bot runtime state — lives in the GitHub Actions cache, not the repo
+anime_queue.json
+anime_history.json
+trailer_queue.json
+trailer_history.json
+*.json.tmp
+
+# Generated media / previews
+out_slides/
 trailer_preview/
+sample_slides/
+sample_slides_noimg/
+test_slides/
+reel_test/
+
+# Python
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
