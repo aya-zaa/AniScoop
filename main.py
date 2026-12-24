@@ -474,22 +474,197 @@ Content: {summary}
 # --------------------------------------------------------------------------- #
 # Scoring / dedupe
 # --------------------------------------------------------------------------- #
+# Same-story window: one announcement must never post twice, even when two
+# sources phrase it differently, but genuinely new news about the same anime
+# (a later trailer, a delay, a premiere date) must still pass. The semantic
+# fingerprint below is anime core + event type + season/year, checked only
+# inside this window.
+DEDUPE_WINDOW_DAYS = float(os.getenv("NEWS_DEDUPE_WINDOW_DAYS", "21"))
+
+_ORDINAL_WORDS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+    "الأول": 1, "الثاني": 2, "الثالث": 3, "الرابع": 4, "الخامس": 5,
+    "السادس": 6, "السابع": 7, "الثامن": 8, "التاسع": 9, "العاشر": 10,
+}
+
+_EVENT_STOP = {
+    "the", "a", "an", "of", "to", "in", "for", "and", "with", "anime",
+    "season", "new", "announces", "announced", "announcement", "reveals",
+    "revealed", "gets", "get", "returns", "return", "returning", "sequel",
+    "trailer", "teaser", "pv", "visual", "poster", "key", "official",
+    "confirmed", "confirm", "coming", "premieres", "premiere", "release",
+    "date", "delayed", "delay", "cast", "joins", "film", "movie",
+    "الموسم", "موسم", "رسميا", "رسميًا", "إعلان", "تأكيد", "عودة",
+    "تريلر", "بوستر", "فيلم", "تأجيل",
+}
+
+
 def _title_tokens(title: str) -> set[str]:
     stop = {"the", "a", "an", "of", "to", "in", "for", "and", "anime",
             "season", "new", "announces", "announced", "reveals", "gets"}
-    return {t for t in re.findall(r"[a-z0-9]+", title.lower())
+    return {t for t in re.findall(r"[a-z0-9]+", (title or "").lower())
             if t not in stop and len(t) > 2}
 
 
-def _is_duplicate_story(title: str, known_titles: list[str]) -> bool:
-    tokens = _title_tokens(title)
-    if len(tokens) < 3:
+def _season_number(text: str) -> int | None:
+    t = (text or "").lower()
+    m = re.search(r"season\s*(\d{1,2})\b", t) or \
+        re.search(r"\b(\d{1,2})(?:st|nd|rd|th)\s+season\b", t) or \
+        re.search(r"الموسم\s*(\d{1,2})\b", t)
+    if m:
+        return int(m.group(1))
+    for word, num in _ORDINAL_WORDS.items():
+        if re.search(rf"\b{re.escape(word)}\s+season\b", t) or \
+                f"الموسم {word}" in t:
+            return num
+    return None
+
+
+def _event_type(text: str, news_type: str = "") -> str:
+    """Stable event kind, independent of source phrasing."""
+    t = f" {(text or '').lower()} "
+    hint = (news_type or "").lower()
+    season = _season_number(t)
+    announces = bool(re.search(
+        r"announc|confirm|gets?\b|returns?\b|returning|sequel|"
+        r"إعلان|تأكيد|عودة|الموسم", t))
+    if re.search(r"delay|postpon|تأجيل|تأجل", t) or hint == "delay":
+        return "delay"
+    if re.search(r"finale|final episode|ends?\b|ending|النهاية|الأخيرة", t):
+        return "finale"
+    if season is not None and announces:
+        return "season_announcement"
+    if re.search(r"\bfilm\b|\bmovie\b|فيلم", t) or hint == "movie":
+        return "movie"
+    if re.search(r"trailer|teaser|\bpv\b|تريلر|إعلان تشويقي", t) \
+            or hint == "trailer":
+        return "trailer"
+    if season is not None:
+        return "season_announcement"
+    if re.search(r"visual|poster|بوستر|ملصق", t) or hint == "poster":
+        return "poster"
+    if re.search(r"cast|voice actor|joins|طاقم|مؤدي", t) or hint == "cast":
+        return "cast"
+    if re.search(r"premiere|release date|موعد العرض|تاريخ الإصدار", t):
+        return "premiere_date"
+    if hint in ("season",):
+        return "season_announcement"
+    return hint or "announcement"
+
+
+def _anime_core_tokens(title: str, anime_name: str = "") -> set[str]:
+    """Anime identity tokens with event phrasing stripped.
+
+    Prefer the AI-extracted official name when available; otherwise derive
+    the core from the headline so cross-source phrasing still matches.
+    """
+    source = (anime_name or "").strip() or (title or "")
+    source = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", source)
+    source = source.lower().replace("’", "'").replace("'", "")
+    tokens = set()
+    for tok in re.findall(r"[a-z0-9]+|[\u0600-\u06FF]+", source):
+        if tok in _EVENT_STOP or tok in _ORDINAL_WORDS:
+            continue
+        if re.fullmatch(r"\d{1,2}(st|nd|rd|th)?", tok):
+            continue
+        if len(tok) > 1:
+            tokens.add(tok)
+    return tokens
+
+
+def story_fingerprint(title: str, summary: str = "", anime_name: str = "",
+                      news_type: str = "") -> dict:
+    text = f"{title} {summary}"
+    year_match = re.search(r"\b(20\d{2})\b", text)
+    core = _anime_core_tokens(title, anime_name)
+    event = _event_type(text, news_type)
+    season = _season_number(text)
+    year = int(year_match.group(1)) if year_match else None
+    return {
+        "core": sorted(core),
+        "event": event,
+        "season": season,
+        "year": year,
+        "key": "|".join([" ".join(sorted(core)), event,
+                          str(season or ""), str(year or "")]),
+    }
+
+
+def _record_fingerprint(record: dict) -> dict:
+    stored = record.get("story_fingerprint")
+    if isinstance(stored, dict) and stored.get("core"):
+        return stored
+    return story_fingerprint(
+        record.get("title_en") or record.get("title_ar") or "",
+        record.get("post_body") or "",
+        record.get("anime_name") or "",
+        record.get("news_type") or "")
+
+
+def _record_time(record: dict) -> datetime | None:
+    for key in ("published_at", "tg_published_at", "recorded_at",
+                "queued_at"):
+        raw = record.get(key)
+        if raw:
+            try:
+                dt = datetime.fromisoformat(str(raw))
+                return dt if dt.tzinfo else dt.replace(tzinfo=TIMEZONE)
+            except ValueError:
+                continue
+    return None
+
+
+def _fingerprints_match(a: dict, b: dict) -> bool:
+    if a.get("event") != b.get("event"):
         return False
-    for known in known_titles:
-        other = _title_tokens(known)
-        if len(other) >= 3 and len(tokens & other) / len(tokens | other) >= 0.55:
+    for field in ("season", "year"):
+        if a.get(field) and b.get(field) and a[field] != b[field]:
+            return False
+    core_a, core_b = set(a.get("core") or []), set(b.get("core") or [])
+    if not core_a or not core_b:
+        return False
+    overlap = len(core_a & core_b)
+    containment = overlap / min(len(core_a), len(core_b))
+    # Same anime + same event (+season/year when known): phrasing-proof.
+    return overlap >= 2 and containment >= 0.8
+
+
+def is_duplicate_story(title: str, records: list[dict], summary: str = "",
+                       anime_name: str = "", news_type: str = "",
+                       now: datetime | None = None) -> bool:
+    """True when this story already queued/published inside the window.
+
+    Legacy records without timestamps are treated as recent (they come from
+    the bounded history tail), so old state still protects against repeats.
+    """
+    now = now or now_local()
+    fp = story_fingerprint(title, summary, anime_name, news_type)
+    tokens = _title_tokens(title)
+    for record in records:
+        when = _record_time(record)
+        if when and now - when > timedelta(days=DEDUPE_WINDOW_DAYS):
+            continue
+        record_fp = _record_fingerprint(record)
+        if _fingerprints_match(fp, record_fp):
+            return True
+        if fp.get("event") != record_fp.get("event"):
+            continue  # different event about same anime is new news
+        if any(fp.get(f) and record_fp.get(f) and fp[f] != record_fp[f]
+               for f in ("season", "year")):
+            continue  # e.g. season 4 after season 3 is new news
+        # Fallback: strong headline similarity inside the same window.
+        other = _title_tokens(record.get("title_en")
+                              or record.get("title_ar") or "")
+        if len(tokens) >= 3 and len(other) >= 3 and \
+                len(tokens & other) / len(tokens | other) >= 0.55:
             return True
     return False
+
+
+def _is_duplicate_story(title: str, known_titles: list[str]) -> bool:
+    return is_duplicate_story(
+        title, [{"title_en": t} for t in known_titles])
 
 
 def _pre_score(title: str, summary: str, trending: set[str]) -> float:
@@ -554,7 +729,7 @@ def gather_candidates(known_links: set[str]) -> list[dict[str, Any]]:
 def collect_news_to_queue(dry_run: bool = False) -> None:
     history, queue = load_history(), load_queue()
     known_links = {i.get("link") for i in history + queue}
-    known_titles = [i.get("title_en", "") for i in history[-80:] + queue]
+    known_records = history[-120:] + queue
     candidates = gather_candidates(known_links)
     logger.info("Candidates gathered: %d", len(candidates))
 
@@ -569,8 +744,11 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
         if analyses >= MAX_AI_ANALYSES_PER_RUN or len(queue) >= QUEUE_MAX:
             break
         title, link = cand["title_en"], cand["link"]
-        if _is_duplicate_story(title, known_titles):
+        if is_duplicate_story(title, known_records, cand.get("summary", "")):
             history.append({"link": link, "title_en": title,
+                            "story_fingerprint": story_fingerprint(
+                                title, cand.get("summary", "")),
+                            "recorded_at": now_local().isoformat(),
                             "status": "تخطي - خبر مكرر"})
             known_links.add(link)
             save_history(history)
@@ -600,7 +778,6 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
         if not ai.get("should_publish", False):
             history.append({"link": link, "title_en": title, "status": "تخطي"})
             known_links.add(link)
-            known_titles.append(title)
             save_history(history)
             continue
 
@@ -609,6 +786,26 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
                 return max(1, min(10, int(ai.get(key, default))))
             except (TypeError, ValueError):
                 return default
+
+        # Semantic re-check with the AI-extracted anime name/event: catches
+        # the same announcement phrased differently by another source.
+        if is_duplicate_story(title, known_records, content,
+                              ai.get("anime_name", ""),
+                              ai.get("news_type", "")):
+            history.append({"link": link, "title_en": title,
+                            "anime_name": ai.get("anime_name", ""),
+            "story_fingerprint": story_fingerprint(
+                title, content, ai.get("anime_name", ""),
+                ai.get("news_type", "")),
+                            "news_type": ai.get("news_type", ""),
+                            "story_fingerprint": story_fingerprint(
+                                title, content, ai.get("anime_name", ""),
+                                ai.get("news_type", "")),
+                            "recorded_at": now_local().isoformat(),
+                            "status": "تخطي - خبر مكرر"})
+            known_links.add(link)
+            save_history(history)
+            continue
 
         hype, popularity = _score("hype_score"), _score("popularity_score")
         is_urgent = bool(ai.get("is_urgent", False))
@@ -624,7 +821,6 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             history.append({"link": link, "title_en": title,
                             "status": f"تخطي - أولوية منخفضة ({final_score})"})
             known_links.add(link)
-            known_titles.append(title)
             save_history(history)
             continue
 
@@ -634,7 +830,6 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             history.append({"link": link, "title_en": title,
                             "status": "تخطي - بلا صورة آمنة"})
             known_links.add(link)
-            known_titles.append(title)
             save_history(history)
             continue
 
@@ -645,6 +840,9 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             "status": ai.get("status", "رسمي"),
             "news_type": ai.get("news_type", "announcement"),
             "anime_name": ai.get("anime_name", ""),
+            "story_fingerprint": story_fingerprint(
+                title, content, ai.get("anime_name", ""),
+                ai.get("news_type", "")),
             "post_body": ai.get("post_text", ""),
             "details": ai.get("details") or [],
             "source": cand["source"],
@@ -658,7 +856,7 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             "queued_at": now_local().isoformat(),
         })
         known_links.add(link)
-        known_titles.append(title)
+        known_records.append(queue[-1])
         save_queue(queue)
         logger.info("Queued [%s score=%.1f hype=%d] %s",
                     tier, final_score, hype, title)
@@ -1060,6 +1258,12 @@ def _finalize_item(queue, history, item, ig_published, published_at,
         "link": item.get("link"), "title_en": item.get("title_en"),
         "title_ar": item.get("title_ar"), "status": item.get("status"),
         "news_type": item.get("news_type"),
+        "anime_name": item.get("anime_name", ""),
+        "story_fingerprint": item.get("story_fingerprint") or
+        story_fingerprint(item.get("title_en", ""), item.get("post_body", ""),
+                          item.get("anime_name", ""),
+                          item.get("news_type", "")),
+        "recorded_at": now_local().isoformat(),
         "is_urgent": item.get("is_urgent", False),
         "hype_score": item.get("hype_score", 5),
         "final_score": item.get("final_score"),

@@ -1016,6 +1016,72 @@ def _ig_wait_finished(container_id, timeout=600, interval=10):
     return False, {"timeout": True, **last}
 
 
+def _ig_result_is_uncertain(info) -> bool:
+    """True when Instagram may already have the Reel but told us it failed.
+
+    Haikyu proved this is real: ProcessingFailedError came back, yet the
+    Reel was live. After a container exists, any processing/publish error,
+    timeout, or dropped response is ambiguous, so the same Reel must never
+    be submitted again automatically.
+    """
+    if not isinstance(info, dict):
+        return False
+    if info.get("uncertain"):
+        return True
+    stage = str(info.get("stage") or "")
+    if stage in ("processing", "processing_url", "publish", "publish_url",
+                 "upload"):
+        return True
+    blob = json.dumps(info, ensure_ascii=False, default=str).lower()
+    return any(marker in blob for marker in (
+        "processingfailederror", "processing failed", "timeout",
+        "timed out", "connection", "read timed out"))
+
+
+def _ig_recent_media_has(caption: str) -> bool | None:
+    """Check recent IG media for this caption. True=found, False=not found,
+    None=could not verify (caller must stay uncertain, never re-post)."""
+    if not (IG_USER_ID and IG_ACCESS_TOKEN):
+        return None
+    marker = " ".join((caption or "").split())[:80].lower()
+    if not marker:
+        return None
+    try:
+        r = requests.get(
+            f"{_ig_base()}/{IG_USER_ID}/media",
+            params={"fields": "id,caption,media_type,timestamp",
+                    "limit": 10, "access_token": IG_ACCESS_TOKEN},
+            timeout=30)
+        data = r.json()
+        if "data" not in data:
+            return None
+        for media in data.get("data") or []:
+            existing = " ".join(str(media.get("caption") or "").split()).lower()
+            if marker and marker in existing:
+                return True
+        return False
+    except Exception as e:
+        logger.warning(f"IG recent-media verification failed: {e}")
+        return None
+
+
+def _ig_uncertain_result(stage, response, caption, container_id=None):
+    """Resolve an ambiguous Reel result: verify recent media; if the Reel
+    is there, report success; otherwise mark uncertain so no retry ever
+    submits the same Reel a second time."""
+    found = _ig_recent_media_has(caption)
+    info = {"stage": stage, "response": response,
+            "container_id": container_id}
+    if found:
+        logger.info("Reel found in recent IG media despite error response; "
+                    "treating as published, no retry.")
+        return True, {**info, "verified_recent_media": True}
+    logger.warning("Reel result uncertain (may already be live); "
+                   "automatic retry disabled for this item.")
+    return False, {**info, "uncertain": True,
+                   "verified_recent_media": found}
+
+
 def _ig_publish_container(container_id):
     r = requests.post(
         f"{_ig_base()}/{IG_USER_ID}/media_publish",
@@ -1120,11 +1186,15 @@ def _ig_publish_reel_url(video_url, caption, cover_url=None):
         return False, {"stage": "create_container_url", "response": r1}
     ok, status = _ig_wait_finished(cid)
     if not ok:
-        return False, {"stage": "processing_url", "response": status}
-    ok, res = _ig_publish_container(cid)
+        return _ig_uncertain_result("processing_url", status, caption, cid)
+    try:
+        ok, res = _ig_publish_container(cid)
+    except Exception as e:
+        return _ig_uncertain_result("publish_url", str(e), caption, cid)
     if ok:
-        return True, {"stage": "publish_url", "response": res}
-    return False, {"stage": "publish_url", "response": res}
+        return True, {"stage": "publish_url", "response": res,
+                      "container_id": cid}
+    return _ig_uncertain_result("publish_url", res, caption, cid)
 
 
 def ig_publish_reel(path, caption, cover_url=None):
@@ -1141,12 +1211,17 @@ def ig_publish_reel(path, caption, cover_url=None):
             ok, info = _ig_publish_reel_url(hosted, caption, cover_url)
             if ok:
                 return True, info
+            if _ig_result_is_uncertain(info):
+                # Meta may already have this Reel; a resumable fallback
+                # could publish the same Reel twice. Stop here.
+                return False, info
             logger.warning(f"Reel video_url path failed, falling back "
                            f"to resumable: {info}")
         except Exception as e:
             logger.warning(f"Reel video_url exception, falling back: {e}")
     last = None
     for attempt in range(1, 3):
+        cid = None
         try:
             data = {"media_type": "REELS", "upload_type": "resumable",
                     "caption": caption[:2200], "access_token": IG_ACCESS_TOKEN}
@@ -1179,22 +1254,23 @@ def ig_publish_reel(path, caption, cover_url=None):
                 up_json = {"http_status": up.status_code, "body": up.text[:300]}
             if up.status_code >= 400 or "error" in up_json \
                     or not up_json.get("success", True):
-                last = {"stage": "upload", "response": up_json}
-                logger.warning(f"Reel upload failed (attempt {attempt}): {up_json}")
-                time.sleep(5)
-                continue
+                # Container exists and bytes may have landed: ambiguous.
+                return _ig_uncertain_result("upload", up_json, caption, cid)
             ok, status = _ig_wait_finished(cid)
             if not ok:
-                last = {"stage": "processing", "response": status}
-                logger.warning(f"Reel processing failed (attempt {attempt}): {status}")
-                time.sleep(5)
-                continue
+                # ProcessingFailedError can still mean the Reel went live
+                # (Haikyu). Verify recent media; never resubmit blindly.
+                return _ig_uncertain_result(
+                    "processing", status, caption, cid)
             ok, res = _ig_publish_container(cid)
             if ok:
-                return True, {"stage": "publish", "response": res}
-            last = {"stage": "publish", "response": res}
-            time.sleep(10)
+                return True, {"stage": "publish", "response": res,
+                              "container_id": cid}
+            return _ig_uncertain_result("publish", res, caption, cid)
         except Exception as e:
+            if cid:
+                return _ig_uncertain_result(
+                    "exception", str(e), caption, cid)
             last = {"stage": "exception", "response": str(e)}
             logger.warning(f"Reel publish exception (attempt {attempt}): {e}")
             time.sleep(5)
@@ -1448,6 +1524,19 @@ def _finalize(queue, history, item, status, **extra):
 
 
 async def publish_item(item, queue, history):
+    if item.get("ig_state") == "uncertain" or item.get("ig_uncertain"):
+        logger.warning(
+            f"Skipping uncertain Reel (no re-post): {item.get('title_ar')}")
+        _finalize(
+            queue, history, item, "نُشر",
+            tg_published=bool(item.get("tg_message_id")),
+            ig_published=False, ig_mode="reel_uncertain", ig_uncertain=True,
+            ig_container_id=item.get("ig_container_id"),
+            tg_message_id=item.get("tg_message_id"),
+            published_at=item.get("tg_published_at")
+            or now_local().isoformat(),
+        )
+        return "published"
     need_tg = not item.get("tg_message_id")
     ig_mode = decide_ig_mode(item)
     need_ig_video = ig_mode == "reel"
@@ -1536,6 +1625,28 @@ async def publish_item(item, queue, history):
             else:
                 ig_info = {"stage": "missing_media"}
 
+            if not ig_ok and _ig_result_is_uncertain(ig_info):
+                # The Reel may already be live. Finalize as uncertain and
+                # remove from the queue: no automatic retry, no announce
+                # fallback, so the same Reel can never post twice.
+                item["ig_state"] = "uncertain"
+                item["ig_uncertain_at"] = now_local().isoformat()
+                logger.warning(
+                    f"Reel uncertain, retry disabled: {item['title_ar']} "
+                    f"| {ig_info}")
+                _finalize(
+                    queue, history, item, "نُشر",
+                    tg_published=True, ig_published=False,
+                    ig_mode="reel_uncertain", ig_uncertain=True,
+                    ig_container_id=(ig_info or {}).get("container_id"),
+                    ig_uncertain_reason=str(
+                        (ig_info or {}).get("stage") or "uncertain"),
+                    subs_used=used,
+                    tg_message_id=item.get("tg_message_id"),
+                    published_at=item.get("tg_published_at")
+                    or now_local().isoformat(),
+                )
+                return "published"
             if not ig_ok:
                 item["ig_retries"] = item.get("ig_retries", 0) + 1
                 logger.warning(f"Reel failed ({item['ig_retries']}/{MAX_RETRIES}): {ig_info}")

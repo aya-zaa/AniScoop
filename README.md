@@ -1,228 +1,202 @@
 <div align="center">
 
-<img src="assets/pictures/aniscoop_noB.png" alt="AniScoop" width="220">
+<img src="assets/pictures/aniscoop_noB.png" alt="AniScoop logo" width="200">
 
-# 🎌 AniScoop
+# AniScoop
 
-### أخبار الأنمي بالعربية… أولًا بأول، بتصميم يليق بها
+**Automated Arabic anime news and trailers for Telegram and Instagram.**
 
-**AniScoop** بوت نشر آلي يجمع أهم أخبار الأنمي والتريلرات الرسمية من مصادر موثوقة،
-يختار ما يهم الجمهور فعلًا، يكتب الخبر بعربية احترافية، يصمّمه في صور جميلة،
-ثم ينشره على **Telegram** و**Instagram** — دون سيرفر ودون تدخل يدوي.
+[Instagram @ani_scoop](https://www.instagram.com/ani_scoop) ·
+[Telegram @ani_scoop](https://t.me/ani_scoop)
 
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Automated-2088FF?logo=githubactions&logoColor=white)
 ![Telegram](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)
 ![Instagram](https://img.shields.io/badge/Instagram-Graph%20API-E4405F?logo=instagram&logoColor=white)
-![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Automated-2088FF?logo=githubactions&logoColor=white)
 
 </div>
 
----
+> **بالعربية:** AniScoop بوت آلي يجمع أهم أخبار الأنمي والتريلرات الرسمية، يرتبها حسب الأهمية والشعبية، يكتبها بالعربية، يصممها في كاروسيل وريلز، وينشرها على Telegram وInstagram عبر GitHub Actions دون خادم دائم.
 
-## ✨ ماذا يفعل AniScoop؟
+## Overview
 
-| | |
-|---|---|
-| 📰 **أخبار مختارة بعناية** | يراقب مصادر أنمي موثوقة، ويقدّم أخبار الأنميات المشهورة والرائجة على غيرها — لا ينشر أي خبر وخلاص. |
-| 🎨 **كاروسيل مصمّم** | كل خبر يتحول إلى صورتين أو ثلاث بقياس 1080×1350: غلاف بالعنوان، ثم الصورة كاملة دون قص، ثم أهم التفاصيل حسب الموضوع. |
-| 🎬 **تريلرات مترجمة** | يلتقط العروض التشويقية الرسمية من قنوات الاستوديوهات، يترجمها إلى العربية ويحرق الترجمة في الفيديو، وينشر ريلًا قصيرًا جذابًا في Instagram والتريلر الكامل في Telegram. |
-| 🌱 **استمرارية بلا فراغ** | إذا مرّ يوم بلا خبر أو تريلر قوي، ينشر البوت كاروسيل «حلقات قادمة خلال 24 ساعة» من AniList (مرة واحدة يوميًا كحد أقصى، وفي المساء فقط). |
-| 📱 **نشر مزدوج** | نفس الكاروسيل المصمّم على Telegram وInstagram، وفيديوهات Reels بإطار 9:16 أنيق. |
-| 🛡️ **فلتر عائلي** | كل صورة وكل لقطة فيديو تُفحص بالذكاء الاصطناعي قبل النشر. |
-| ☁️ **بلا سيرفر** | يعمل كاملًا عبر GitHub Actions في أوقات ذروة الجمهور. |
+AniScoop is a Python automation system with two independent publishing pipelines:
 
----
+- **News** — collects anime news from RSS sources, ranks it, writes an Arabic post, renders a designed carousel, and publishes it to Telegram and Instagram.
+- **Trailers** — monitors official anime YouTube channels, prepares Arabic-subtitled video, publishes the full trailer to Telegram, and publishes a designed vertical Reel to Instagram.
 
-## 📰 خط الأخبار
+The repository contains code and static assets only. Runtime queues and history are kept outside the repository, and generated media is hosted externally when a publishing API requires a public URL.
+
+## Features
+
+### News pipeline
+
+- RSS collection from Anime News Network, Crunchyroll, Anime Corner, and MyAnimeList News, with ComicBook Anime, Siliconera Anime, and Anime Herald as lower-weight supporting sources.
+- Ranking based on source trust, recency, expected audience interest, and trending signals from AniList and Jikan/MyAnimeList.
+- Filtering of low-value categories such as merchandise, rankings, reviews, and interviews.
+- Semantic duplicate detection using the anime title, event type, and season or year, so the same announcement is not republished under a different headline.
+- Arabic post generation with confirmed facts, source attribution, cautious wording for rumors, and engagement-oriented captions.
+- Family-safety checks for candidate images before selection.
+- Designed **1080×1350 JPEG carousels** with at least two slides: a cover, the full artwork, and a details slide when useful.
+- Publishing limits and spacing designed to avoid flooding the audience: up to four news posts per day by default, with shorter spacing for urgent items.
+
+### Trailer pipeline
+
+- Monitoring of official channels listed in `trailer_sources.json`, including Crunchyroll, Netflix Anime, Aniplex USA, TOHO animation, MAPPA, KADOKAWA Anime, ufotable, Bandai Namco Filmworks, Wit Studio, and Toei Animation.
+- Detection of official trailers, teasers, and promotional videos.
+- Arabic subtitles from an available subtitle track when possible, otherwise machine-translated and burned into the video with FFmpeg.
+- Family-safety checks for thumbnails and sampled video frames.
+- Full trailer publishing to Telegram with an Arabic explanatory caption.
+- **1080×1920 Instagram Reels** with a black-band design: Arabic hook and title above the video, AniScoop branding and a Telegram call to action below it, and subtitles kept on the video itself.
+- Longer trailers are trimmed to a focused Reel segment while the full version remains available on Telegram.
+- Publishing limits and spacing: up to three trailers per day by default, during daytime and evening hours in the Africa/Algiers timezone.
+
+### Continuity
+
+When no strong news item has been published for an extended quiet period, AniScoop can publish an evening carousel of anime episodes scheduled for the next 24 hours, using AniList schedule data. This is limited to once per day and does not replace real news.
+
+### AI providers
+
+News and video workloads use separate provider chains so they do not compete for the same quota:
+
+| Pipeline | Primary | Fallback |
+|---|---|---|
+| News | Groq | OpenRouter |
+| Video | Gemini | Groq, then OpenRouter |
+
+AI is used for news analysis and Arabic writing, trailer analysis and hooks, subtitle translation, and image/frame safety checks. Provider model names can be adjusted through environment variables where supported by the code.
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    A[مصادر RSS] --> B[تقييم أولي<br/>مشهور؟ رائج؟ مهم؟]
-    B --> C[تحليل وكتابة عربية<br/>Groq + OpenRouter]
-    C --> D[اختيار أكبر صورة آمنة]
-    D --> E[تصميم الكاروسيل<br/>1080×1350 JPEG]
-    E --> F[Telegram]
-    E --> G[Instagram Carousel]
+    RSS[RSS sources] --> News[main.py<br/>rank · deduplicate · write]
+    AniList[AniList / Jikan] --> News
+    News --> Carousel[media_builder.py<br/>1080×1350 carousel]
+    Carousel --> Telegram[Telegram]
+    Carousel --> Instagram[Instagram carousel]
+
+    YouTube[Official YouTube channels] --> Trailers[trailers.py<br/>subtitles · safety · encode]
+    VideoAI[video_ai.py<br/>Gemini video AI] --> Trailers
+    Trailers --> Telegram
+    Trailers --> Reel[Instagram Reel<br/>1080×1920]
 ```
 
-**المصادر الأساسية:** Anime News Network (أخبار فقط) · Crunchyroll · Anime Corner · MyAnimeList News
+## Tech stack
 
-**مصادر مساندة بوزن أقل وفلترة صارمة:** ComicBook Anime · Siliconera Anime · Anime Herald
+- **Language:** Python 3.11
+- **Automation:** GitHub Actions
+- **News ingestion:** RSS with `feedparser`, article extraction with Beautiful Soup
+- **Anime data:** AniList GraphQL API and Jikan API
+- **AI:** Groq, OpenRouter, and Gemini through provider APIs
+- **Media:** Pillow for carousel and Reel overlays; FFmpeg for subtitle burning and video encoding; yt-dlp for trailer retrieval
+- **Publishing:** Telegram Bot API and Instagram Graph API
 
-**كيف يختار الخبر؟** لا يكفي أن يكون الخبر جديدًا. كل خبر يحصل على درجة نهائية تجمع:
-
-- 🔥 **الحماس (hype):** موسم جديد؟ فيلم؟ إعلان منتظر؟ تأجيل؟
-- 💜 **الشعبية:** هل يعرف الجمهور العربي هذا الأنمي ويحبه؟
-- 📈 **الرواج الآن:** مطابقة مع قائمة الرائج في AniList وMyAnimeList.
-- 🗞️ **ثقة المصدر وحداثة الخبر.**
-
-الأخبار القوية تُنشر أولًا دائمًا. الأخبار المتوسطة تبقى «احتياطية» ولا تُنشر إلا إذا مرّت ساعات دون خبر أهم، وأخبار البضائع والتصنيفات والمقابلات تُستبعد من البداية. الأخبار المكررة من مصادر مختلفة تُكتشف وتُدمج، والأخبار القديمة تنتهي صلاحيتها بدل أن تُنشر متأخرة.
-
-**النص:** عنوان عربي قوي، مقدمة مشوّقة، نقاط بالحقائق المؤكدة فقط (التاريخ، الاستوديو، المنصة، الطاقم)، وسؤال يفتح النقاش مع المتابعين — دون اختراع أي معلومة، ومع وسم الإشاعات بوضوح بأنها غير مؤكدة.
-
-### 🎨 تصميم الكاروسيل
-
-1. **الغلاف:** الصورة تملأ الإطار كخلفية، وفوقها عنوان الخبر بخط Alexandria العريض، مع شارة نوع الخبر (موسم جديد، فيلم، تأجيل، عاجل…) وشعار AniScoop.
-2. **الصورة كاملة:** البوستر أو الصورة الرسمية كما هي، دون أي قص، على خلفية ضبابية أنيقة.
-3. **أهم التفاصيل** *(عند الحاجة)*: الحقائق الأساسية في نقاط واضحة.
-
-الصور تُرفع جودتها تلقائيًا: يبحث البوت عن النسخة الأصلية كاملة الحجم بدل المصغّرات، ويختار أكبر صورة تجتاز الفلتر العائلي، ثم يصدّر بجودة JPEG عالية وقياس Instagram المثالي.
-
-> **قاعدة ثابتة:** لا يُنشر خبر بأقل من صورتين أبدًا، ولا يسقط Instagram أبدًا إلى صورة واحدة بلا تصميم. إذا تعذّرت استضافة السلايدات، يبقى الخبر في الطابور وتُعاد محاولة Instagram في الدورة التالية مع تنبيه للأدمن.
-
----
-
-## 🎬 خط التريلرات
-
-يراقب AniScoop قنوات يوتيوب الرسمية: **Crunchyroll · Netflix Anime · Aniplex USA · TOHO animation · MAPPA · KADOKAWA Anime · ufotable · Bandai Namco Filmworks · Wit Studio · Toei Animation** — ويلتقط فقط الـTrailer والـTeaser والـPV الرسمية.
-
-- 🌐 **ترجمة عربية** محروقة في الفيديو (رسمية إن وُجدت، أو مترجمة آليًا من الإنجليزية).
-- 🛡️ **فحص سلامة** للصورة المصغّرة ولقطات من الفيديو قبل النشر.
-- ✈️ **Telegram:** التريلر **الكامل** بإطاره الأصلي وبأعلى جودة ممكنة، وتحته شرح ما هذا الفيديو ومصدره.
-- 📸 **Instagram Reels:** إطار 1080×1920 بخلفية سوداء؛ Hook عربي قصير واسم الأنمي ونوع الإعلان في الشريط الأسود **فوق** الفيديو، ودعوة واضحة لمتابعة التريلر الكامل في Telegram في الشريط **تحته** وفي آخر ثواني الريل — النص لا يغطي الفيديو أبدًا، والترجمة تبقى على الفيديو نفسه. إذا كان التريلر طويلًا، يأخذ الريل مقطعًا مركزًا (~60 ثانية) ويبقى الكامل في Telegram.
-
-### 🧠 ذكاء منفصل: المنشورات وحدها والفيديوات وحدها
-
-حتى لا تتزاحم الحصص، لكل خط مزوّده:
-
-| الخط | الأساس | الاحتياطي |
-|---|---|---|
-| 📰 المنشورات (`main.py`) | Groq | OpenRouter |
-| 🎬 الفيديوات (`trailers.py` + `video_ai.py`) | **Gemini** (`gemini-3.5-flash-lite` افتراضيًا) | Groq ثم OpenRouter |
-
-Gemini يخدم الفيديو في: اختيار التريلر وكتابة العنوان والـHook، ترجمة الترجمة المرئية إلى العربية، وفحص سلامة اللقطات. إذا لم يوجد مفتاح Gemini، يرجع خط الفيديو تلقائيًا إلى Groq/OpenRouter ولا يتعطل البوت. اسم النموذج قابل للضبط بمتغيري `VIDEO_AI_MODEL` و`VIDEO_AI_FALLBACK_MODEL` دون لمس الكود.
-
----
-
-## ⏰ أوقات النشر
-
-يعمل البوت في أوقات ذروة الجمهور العربي والجزائري (**Africa/Algiers**):
-
-| الوقت | | الوقت | |
-|---|---|---|---|
-| **12:30** | استراحة الغداء | **21:00** | ذروة المساء |
-| **15:30** | بعد الظهر | **22:45** | سهرة الأنمي |
-| **18:30** | بداية المساء | | |
-
-- الأخبار: حتى **4 منشورات يوميًا**، بفاصل ساعتين ونصف على الأقل (الأخبار العاجلة تتجاوز الفاصل).
-- التريلرات: حتى **3 يوميًا**، بفاصل 3 ساعات، بين 12:00 و23:00.
-- الجدولة داخل GitHub Actions نفسها — لا حاجة لأي خدمة خارجية.
-
----
-
-## 🛠️ التقنيات
-
-| الطبقة | التقنية |
-|---|---|
-| اللغة | Python 3.11 |
-| الذكاء الاصطناعي | منشورات: Groq + OpenRouter · فيديوات: Gemini أساسًا وGroq/OpenRouter احتياطيًا |
-| المصادر | RSS · AniList · Jikan (MyAnimeList) · YouTube عبر yt-dlp |
-| التصميم | Pillow بخط Alexandria — رسم عربي RTL كامل |
-| الفيديو | ffmpeg (ترجمة محروقة، إطار Reels، جودة عالية) |
-| النشر | Telegram Bot API · Instagram Graph API |
-| التشغيل | GitHub Actions + حالة محفوظة في Actions cache خارج المستودع |
-
----
-
-## 🚀 التشغيل
-
-### 1. التثبيت
-
-```bash
-git clone https://github.com/aya-zaa/AniScoop.git
-cd AniScoop
-pip install -r requirements.txt -r requirements-trailers.txt
-```
-
-يحتاج خط التريلرات أيضًا إلى `ffmpeg` مثبّتًا على الجهاز.
-
-### 2. الأسرار
-
-أنشئ ملف `.env` محليًا، أو أضفها في **Settings → Secrets and variables → Actions** عند التشغيل على GitHub:
-
-```env
-TELEGRAM_BOT_TOKEN=...
-TELEGRAM_CHANNEL_ID=...
-ADMIN_CHAT_ID=...
-GROQ_API_KEY=...
-OPENROUTER_API_KEY=...
-IG_USER_ID=...
-IG_ACCESS_TOKEN=...
-```
-
-### مفتاح Gemini لخط الفيديو (موصى به)
-
-1. ادخل إلى [Google AI Studio](https://aistudio.google.com/apikey) بحساب Google.
-2. أنشئ مفتاح API جديدًا (Create API key) وانسخه.
-3. في مستودع GitHub: **Settings → Secrets and variables → Actions → New repository secret**.
-4. الاسم بالضبط: `GEMINI_API_KEY` — والقيمة هي المفتاح الذي نسخته.
-5. لا ترسل قيمة المفتاح لأي شخص ولا تضعها في الكود أو المحادثات؛ مكانها الوحيد هو GitHub Secrets (وملف `.env` المحلي إن شغّلت البوت على جهازك).
-
-بدون هذا المفتاح يعمل البوت كما كان (Groq/OpenRouter للفيديو أيضًا)، وبإضافته تصبح للفيديوات حصتها المستقلة وجودة Gemini في الترجمة والرؤية.
-
-اختياريًا، لاستضافة سلايدات Instagram على Cloudinary (وإلا تُستضاف مؤقتًا خارج GitHub تلقائيًا):
-
-```env
-CLOUDINARY_CLOUD_NAME=...
-CLOUDINARY_API_KEY=...
-CLOUDINARY_API_SECRET=...
-```
-
-> ⚠️ لا تضع الأسرار الحقيقية في الكود ولا في هذا الملف أبدًا.
-
-### 3. التشغيل
-
-```bash
-python main.py --dry-run     # جمع وتحليل ورندر واستضافة سلايدات، دون نشر ودون حفظ حالة
-python main.py               # دورة أخبار كاملة
-python trailers.py --dry-run # تجربة التريلرات دون نشر
-python trailers.py           # دورة تريلرات كاملة
-```
-
-على GitHub Actions يعمل كل شيء تلقائيًا حسب الجدول أعلاه، ويمكن تشغيله يدويًا من تبويب **Actions**.
-
-### كيف تصل السلايدات إلى Instagram؟
-
-Instagram يشترط روابط صور عامة بصيغة JPEG. يرفع البوت السلايدات إلى Cloudinary إن ضُبطت أسراره، وإلا إلى استضافة مؤقتة خارج GitHub (Litterbox ثم Uguu وCatbox وtmpfiles كبدائل)، يتحقق أنها أصبحت متاحة فعلًا كصور JPEG، ثم ينشر الكاروسيل كاملًا. السلايدات لا تُحفظ أبدًا داخل هذا المستودع، وحالة البوت (الطوابير والسجلات) تُحفظ في GitHub Actions cache لا في المستودع — المستودع للكود فقط. إذا فشلت الاستضافة يبقى الخبر في الانتظار لإعادة المحاولة بدل نشر صورة ناقصة.
-
----
-
-## 📂 بنية المشروع
+## Project structure
 
 ```text
 AniScoop/
-├── main.py                 # خط الأخبار: جمع، تقييم، كتابة، نشر
-├── trailers.py             # خط التريلرات: يوتيوب، ترجمة، Reels
-├── video_ai.py             # ذكاء الفيديو المنفصل (Gemini أساسًا)
-├── media_builder.py        # تصميم كاروسيل الأخبار (1080×1350)
-├── preview.html            # معاينة بصرية لتصميم السلايدات
-├── trailer_sources.json    # قنوات يوتيوب الرسمية المراقبة
+├── main.py                  # News collection, ranking, writing, and publishing
+├── trailers.py              # Trailer collection, subtitles, encoding, and publishing
+├── video_ai.py              # Gemini-backed AI for the video pipeline
+├── media_builder.py         # News carousel rendering
+├── preview.html             # Visual preview for carousel design
+├── trailer_sources.json     # Official YouTube channels to monitor
+├── requirements.txt         # News pipeline dependencies
+├── requirements-trailers.txt
 ├── assets/
-│   ├── fonts/              # خط Alexandria
-│   └── pictures/           # شعار AniScoop
-├── .gitignore              # يمنع الحالة والسلايدات والأسرار من دخول المستودع
+│   ├── fonts/               # Arabic fonts
+│   └── pictures/            # AniScoop logo
 └── .github/workflows/
-    └── bot.yml             # الجدولة والتشغيل الآلي
+    └── bot.yml              # Scheduled GitHub Actions workflow
 ```
 
----
+## How it runs
 
-## 🛡️ الأمان والجودة
+The GitHub Actions workflow runs five times a day at audience peak hours in **Africa/Algiers** time:
 
-- فلتر رؤية عائلي لكل صورة خبر ولكل تريلر قبل النشر.
-- لا حقائق مخترعة: النص يُبنى من نص المقال/وصف الفيديو فقط.
-- الإشاعات موسومة بوضوح، والمصدر مذكور في كل منشور.
-- إعادة محاولات ذكية عند فشل أي منصة، وتنبيه فوري للأدمن عند تعطل Instagram.
-- الأسرار في متغيرات البيئة فقط، ولا تظهر في الكود أو السجلات.
+| Local time |
+|---|
+| 12:30 |
+| 15:30 |
+| 18:30 |
+| 21:00 |
+| 22:45 |
 
----
+Each run executes the news pipeline and then the trailer pipeline. A manual workflow run is also available from the GitHub **Actions** tab, including a dry-run option that renders previews without publishing or saving bot state.
 
-<div align="center">
+Bot state is restored from and saved to the GitHub Actions cache. Generated slides and Reel media are not committed to this repository.
 
-صُنع بحب للأنمي والجمهور العربي 💜
+## Configuration
 
-**AniScoop — Your Anime Source**
+Configuration is provided through environment variables locally or GitHub Actions secrets in automation. Never commit real values.
 
-بواسطة [aya zaanouni](https://github.com/aya-zaa)
+### Required for publishing
 
-</div>
+```env
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHANNEL_ID=
+ADMIN_CHAT_ID=
+GROQ_API_KEY=
+OPENROUTER_API_KEY=
+IG_USER_ID=
+IG_ACCESS_TOKEN=
+```
+
+### Recommended for the video pipeline
+
+```env
+GEMINI_API_KEY=
+```
+
+Without `GEMINI_API_KEY`, the trailer pipeline falls back to Groq and OpenRouter.
+
+### Optional
+
+```env
+CLOUDINARY_CLOUD_NAME=
+CLOUDINARY_API_KEY=
+CLOUDINARY_API_SECRET=
+YT_COOKIES=
+```
+
+Cloudinary can host Instagram carousel slides when configured; otherwise, the bot uses temporary external hosting and verifies that the images are publicly reachable as JPEG files before publishing. `YT_COOKIES` is only needed when YouTube access requires authenticated cookies in the runner environment.
+
+Additional tuning variables are read by the code for publishing limits, gaps, time zones, model names, and feature switches. See `main.py`, `trailers.py`, `video_ai.py`, and `.github/workflows/bot.yml` for the current names and defaults.
+
+## Local usage
+
+Install the dependencies:
+
+```bash
+pip install -r requirements.txt -r requirements-trailers.txt
+```
+
+The trailer pipeline also requires `ffmpeg` to be installed and available on the system path.
+
+Run a dry run without publishing:
+
+```bash
+python main.py --dry-run
+python trailers.py --dry-run
+```
+
+Run one publishing cycle:
+
+```bash
+python main.py
+python trailers.py
+```
+
+For local runs, provide the configuration variables above through the environment or a local `.env` file that is not committed.
+
+## Notes and limitations
+
+- AniScoop depends on third-party source feeds, platform APIs, AI providers, and media-hosting services; availability and quotas can affect a run.
+- Instagram publishing requires public media URLs, so generated carousel slides and Reel files may be hosted temporarily outside GitHub during publication.
+- GitHub Actions scheduling can be delayed by the platform, and cached bot state is not a permanent database.
+- Content is selected and summarized automatically. Posts include their source, and rumors are labeled as unconfirmed.
+
+## Author
+
+Built by [Aya Zaanouni](https://github.com/aya-zaa).
