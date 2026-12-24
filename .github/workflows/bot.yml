@@ -108,7 +108,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          TELEGRAM_CHANNEL_USERNAME: "AniScoop_new"
+          TELEGRAM_CHANNEL_USERNAME: "ani_scoop"
           # Video AI is separate from news AI: Gemini is the primary
           # provider for trailers (own quota); Groq/OpenRouter below are
           # only fallbacks. If the GEMINI_API_KEY secret does not exist
