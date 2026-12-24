@@ -24,6 +24,8 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
+import video_ai
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AniScoop.Trailers")
 
@@ -245,7 +247,14 @@ OPENROUTER_TEXT_MODELS = [
 
 
 def llm(prompt, max_tokens=2000):
-    """Groq first, OpenRouter as fallback (same policy as main.py)."""
+    """Video AI routing: Gemini first (its own quota, separate from the
+    news pipeline), then the legacy Groq -> OpenRouter chain. Without a
+    GEMINI_API_KEY the behaviour is exactly as before the split."""
+    if video_ai.is_configured():
+        try:
+            return video_ai.llm_video(prompt, max_tokens=max_tokens)
+        except Exception as e:
+            logger.warning(f"Gemini video AI failed, falling back: {e}")
     last = None
     providers = [("Groq", groq_client, TEXT_MODELS)]
     if OPENROUTER_API_KEY:
@@ -276,13 +285,13 @@ def llm(prompt, max_tokens=2000):
 
 
 def vision_is_safe(data: bytes, content_type="image/jpeg"):
-    for attempt in range(3):
-        verdict = _vision_is_safe_once(data, content_type)
-        if verdict is not None:
-            return verdict
-        if attempt < 2:
-            time.sleep(20 * (attempt + 1))
-    return None
+    """Gemini (video quota) first, legacy Groq vision as fallback.
+    One pass per provider: retrying a quota-exhausted provider only
+    burns more quota (that is what stalled run #64)."""
+    verdict = video_ai.vision_is_safe(data, content_type)
+    if verdict is not None:
+        return verdict
+    return _vision_is_safe_once(data, content_type)
 
 
 def _vision_is_safe_once(data: bytes, content_type="image/jpeg"):
@@ -402,6 +411,7 @@ Return ONLY a valid JSON object with this exact schema:
   "popularity_score": 1 to 10 integer,
   "hype_score": 1 to 10 integer,
   "title_ar": "Catchy, concise Arabic title WITHOUT brackets or kind labels. Keep the anime's official English/romaji name in Latin letters.",
+  "hook_ar": "Very short Arabic hook for the first seconds of an Instagram Reel, 3 to 7 words, punchy and honest (no clickbait, no spoilers), e.g. 'رسميًا… التريلر وصل!' or 'عودة منتظرة أخيرًا'.",
   "post_text": "Crisp Arabic post (40 to 80 words): 1 short hook sentence, then 2 to 4 bullet points with '• ' for confirmed facts ONLY (release date, studio, platform, cast, theme song), separated by blank lines (\\n\\n), ending with 1 short Arabic engagement question. No URLs."
 }}
 
@@ -566,7 +576,7 @@ def encode_tg(workdir, src, srt, crf=20, max_h=1080):
     return os.path.join(workdir, out)
 
 
-def _make_reel_overlay(workdir, kind, title_ar):
+def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
     """Transparent 1080x1920 overlay: badge + title in the top black band,
     AniScoop branding in the bottom black band. Nothing covers the video."""
     from PIL import Image, ImageDraw, ImageFont
@@ -596,6 +606,15 @@ def _make_reel_overlay(workdir, kind, title_ar):
     draw.text((540, 126), badge_text, font=badge_font, fill=(255, 255, 255, 255),
               anchor="mm", direction="rtl", language="ar")
 
+    # Hook: the first thing a scroller reads, big and honest.
+    hook = re.sub(r"\s+", " ", (hook_ar or "")).strip()
+    title_y = 196
+    if hook:
+        draw.text((540, 188), hook, font=font(66), fill=(255, 255, 255, 255),
+                  anchor="ma", direction="rtl", language="ar",
+                  stroke_width=2, stroke_fill=(0, 0, 0, 180))
+        title_y = 300
+
     # Title, wrapped and centred under the badge (still in the black band).
     title = re.sub(r"\s+", " ", (title_ar or "")).strip()
     for size in (58, 52, 46, 40):
@@ -621,12 +640,24 @@ def _make_reel_overlay(workdir, kind, title_ar):
             lines.append(current)
         if len(lines) <= 3 or size == 40:
             break
-    y = 196
+    y = title_y
     for line in lines[:3]:
         draw.text((540, y), line, font=title_font, fill=(255, 255, 255, 255),
                   anchor="ma", direction="rtl", language="ar",
                   stroke_width=2, stroke_fill=(0, 0, 0, 180))
         y += int(size * 1.35)
+
+    # Bottom band: Telegram CTA pill, then logo chip + tagline.
+    cta_font = font(40, "Bold")
+    cta_text = "التريلر الكامل مترجم في Telegram"
+    cw = int(draw.textlength(cta_text, font=cta_font,
+                             direction="rtl", language="ar")) + 76
+    cta_y = 1920 - 104 - 150 - 96
+    draw.rounded_rectangle([(1080 - cw) // 2, cta_y, (1080 + cw) // 2, cta_y + 76],
+                           radius=38, fill=accent)
+    draw.text((540, cta_y + 38), cta_text, font=cta_font,
+              fill=(255, 255, 255, 255), anchor="mm",
+              direction="rtl", language="ar")
 
     # Bottom band: logo chip + tagline.
     logo_path = os.path.join(base, "assets", "pictures", "aniscoop_noB.png")
@@ -666,8 +697,80 @@ def _has_audio_stream(workdir, src):
         return True
 
 
+def _make_reel_end_overlay(workdir, cta_y):
+    """Transparent overlay shown only in the last seconds of the Reel:
+    a clear Telegram invitation in the black band, never over the scene."""
+    from PIL import Image, ImageDraw, ImageFont
+    base = os.path.dirname(os.path.abspath(__file__))
+    def font(size, weight="ExtraBold"):
+        for name in (f"Alexandria-{weight}.ttf", "Alexandria-Bold.ttf"):
+            path = os.path.join(base, "assets", "fonts", name)
+            if os.path.exists(path):
+                return ImageFont.truetype(path, size)
+        for fallback in ("/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+                         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+            if os.path.exists(fallback):
+                return ImageFont.truetype(fallback, size)
+        return ImageFont.load_default(size=size)
+    img = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    accent = (225, 29, 72, 255)
+    draw.rounded_rectangle([90, cta_y, 990, cta_y + 210], radius=44,
+                           fill=(10, 12, 18, 235), outline=accent, width=4)
+    draw.text((540, cta_y + 62), "التريلر الكامل مترجم", font=font(54),
+              fill=(255, 255, 255, 255), anchor="mm",
+              direction="rtl", language="ar")
+    draw.text((540, cta_y + 148), "في Telegram — الرابط في البايو",
+              font=font(42, "Bold"), fill=(203, 213, 225, 255), anchor="mm",
+              direction="rtl", language="ar")
+    path = os.path.join(workdir, "reel_end_overlay.png")
+    img.save(path)
+    return path
+
+
+def reel_segment(duration):
+    """Instagram gets a tight cut when the trailer is long; Telegram
+    always keeps the full trailer. Returns (start, seconds)."""
+    if duration <= 75:
+        return 0.0, float(duration)
+    return min(15.0, duration - 60.0), 60.0
+
+
+def default_hook(item):
+    hook = (item.get("hook_ar") or "").strip()
+    if hook:
+        return hook
+    return {"تريلر رسمي": "رسميًا… التريلر وصل!",
+            "عرض تشويقي": "أول نظرة رسمية!",
+            "إعلان ترويجي": "إعلان جديد وصل!",
+            "إعلان رسمي": "رسميًا… إعلان جديد!"}.get(
+                item.get("kind", ""), "رسميًا… التريلر وصل!")
+
+
+def _shift_srt(workdir, srt, start, seconds):
+    """Subtitle file for the Reel cut, shifted to the segment start."""
+    if not srt:
+        return None
+    try:
+        with open(os.path.join(workdir, srt), encoding="utf-8",
+                  errors="ignore") as f:
+            cues = parse_srt(f.read())
+        shifted = [{"start": max(0.0, c["start"] - start),
+                    "end": max(0.1, c["end"] - start), "text": c["text"]}
+                   for c in cues
+                   if c["end"] > start and c["start"] < start + seconds]
+        if not shifted:
+            return None
+        write_srt(shifted, os.path.join(workdir, "ig_subs.srt"))
+        return "ig_subs.srt"
+    except Exception as e:
+        logger.warning(f"Reel subtitle shift failed: {e}")
+        return srt
+
+
 def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
-              out="ig.mp4", header_text="", kind="", title_ar=""):
+              out="ig.mp4", header_text="", kind="", title_ar="",
+              hook_ar="", start=0.0, clip_seconds=None):
     """Instagram Reel: 1080x1920, black bands, descriptive text in the bands
     (never over the video), Arabic subtitles burned on the video itself,
     H.264 High/yuv420p/30fps/AAC 48kHz/faststart per Meta's spec."""
@@ -675,7 +778,14 @@ def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
         parts = header_text.split("—", 1)
         kind = kind or parts[0].strip()
         title_ar = parts[1].strip() if len(parts) > 1 else header_text
-    overlay = _make_reel_overlay(workdir, kind, title_ar)
+    overlay = _make_reel_overlay(workdir, kind, title_ar, hook_ar=hook_ar)
+    src_w, src_h, src_dur = probe(os.path.join(workdir, src))
+    clip = float(clip_seconds or max(0.0, src_dur - start))
+    fitted_h = min(1400.0, 1080.0 * src_h / src_w) if src_w else 608.0
+    video_bottom = (1920 - fitted_h) / 2 + fitted_h
+    cta_y = int(min(1920 - 250, video_bottom + 70))
+    end_overlay = _make_reel_end_overlay(workdir, cta_y)
+    end_from = max(0.0, clip - 2.5)
     # Fit the video between the header/footer bands (max height 1400),
     # burn subtitles on the video, pad to 9:16 black, then overlay text.
     fc = (
@@ -683,21 +793,24 @@ def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
         ":force_divisible_by=2:flags=lanczos"
         f"{_sub_filter(srt)},"
         "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,"
-        "fps=30,setsar=1[bg];[bg][1:v]overlay=0:0,format=yuv420p[v]"
+        "fps=30,setsar=1[bg];[bg][1:v]overlay=0:0[bg2];"
+        f"[bg2][2:v]overlay=0:0:enable='gte(t\\,{end_from:.2f})',"
+        "format=yuv420p[v]"
     )
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-i", overlay]
+    cmd = ["ffmpeg", "-y", "-loglevel", "error",
+           "-ss", f"{start:.2f}", "-i", src, "-i", overlay, "-i", end_overlay]
     if _has_audio_stream(workdir, src):
         cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a:0"]
     else:  # Instagram rejects silent reels; add a silent AAC track.
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-                "-filter_complex", fc, "-map", "[v]", "-map", "2:a", "-shortest"]
+                "-filter_complex", fc, "-map", "[v]", "-map", "3:a", "-shortest"]
     cmd += [
         "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
         "-level", "4.1", "-crf", str(crf), "-maxrate", "12M", "-bufsize", "24M",
         "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
         "-pix_fmt", "yuv420p", "-r", "30",
         "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart", out,
+        "-movflags", "+faststart", "-t", f"{clip:.2f}", out,
     ]
     run_cmd(cmd, workdir)
     return os.path.join(workdir, out)
@@ -778,10 +891,15 @@ def prepare_media(item, workdir, need_tg, need_ig, pad_black=False):
         media.width, media.height, media.duration = probe(media.tg_path)
 
     if need_ig:
+        start, clip = reel_segment(dur)
+        media.extra["reel_start"] = start
+        media.extra["reel_seconds"] = clip
         media.ig_path = encode_ig(
-            workdir, src, srt, vertical=IG_VERTICAL, pad_black=True,
+            workdir, src, _shift_srt(workdir, srt, start, clip),
+            vertical=IG_VERTICAL, pad_black=True,
             kind=item.get("kind", "إعلان ترويجي"),
             title_ar=item.get("title_ar", ""),
+            hook_ar=default_hook(item), start=start, clip_seconds=clip,
         )
         if os.path.getsize(media.ig_path) > IG_MAX_BYTES:
             raise TransientError("reel file above Instagram size limit")
@@ -828,7 +946,10 @@ def build_ig_reel_caption(item, used, tg_link):
     if note:
         parts.append(note)
     if tg_link:
-        parts.append(f"📺 تابعوا المزيد على تيليغرام: {tg_link}")
+        parts.append("📺 التريلر الكامل مترجم في Telegram، "
+                     f"مع جدول الحلقات والبوسترات:\n{tg_link}")
+    else:
+        parts.append("📺 التريلر الكامل مترجم في Telegram — الرابط في البايو")
     parts.append(HASHTAGS)
     return "\n\n".join(parts)[:2200]
 
@@ -1139,6 +1260,7 @@ def collect_trailers():
                 "hype_score": hype_score,
                 "popularity_score": popularity_score,
                 "post_body": ai.get("post_text", ""),
+                "hook_ar": (ai.get("hook_ar") or "").strip()[:60],
                 "duration": dur,
                 "thumb_url": thumb_url,
                 "sub_mode": sub_mode,

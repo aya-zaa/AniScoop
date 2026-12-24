@@ -694,6 +694,15 @@ def build_captions(item: dict) -> tuple[str, str]:
     plain_parts = [f"{icon} {title}", body]
     if source_line:
         plain_parts.append(source_line)
+    # Gentle Telegram invitation (Instagram only): the full trailers,
+    # episode calendar and posters live there. Wording rotates by title
+    # so it never reads like copy-paste spam.
+    ctas = [
+        "📺 التريلرات الكاملة مترجمة وجدول الحلقات في Telegram — الرابط في البايو",
+        "🐾 باش ما يفوتك حتى خبر: تابعنا في Telegram، الرابط في البايو",
+        "📺 البوسترات بجودة كاملة وتنبيهات الحلقات في Telegram — الرابط في البايو",
+    ]
+    plain_parts.append(ctas[sum(title.encode()) % len(ctas)])
     plain_parts.append(_hashtags(item))
     plain = "\n\n".join(p for p in plain_parts if p)[:2200]
     html_parts = [f"{icon} <b>{html.escape(title)}</b>", html.escape(body)]
@@ -1121,9 +1130,140 @@ async def _try_instagram(bot, queue, history, item, slide_paths) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------- #
+# Evergreen continuity: one designed "upcoming episodes" carousel when the
+# accounts would otherwise go quiet. Hard limits: at most once a day, only
+# in the evening slots, only if nothing was published for 20+ hours, and
+# never instead of a real pending news item (callers guarantee that).
+# Data: AniList public GraphQL (no key), popularity-ranked, adult filtered.
+# --------------------------------------------------------------------------- #
+EVERGREEN_ENABLED = os.getenv("EVERGREEN_ENABLED", "true").lower() == "true"
+EVERGREEN_MIN_QUIET_HOURS = float(os.getenv("EVERGREEN_MIN_QUIET_HOURS", "20"))
+
+
+def build_evergreen_item(schedules: list, now: datetime) -> dict | None:
+    """Pure builder (unit-testable): AniList airing schedules -> news item."""
+    rows = []
+    seen = set()
+    for entry in schedules or []:
+        media = entry.get("media") or {}
+        if media.get("isAdult"):
+            continue
+        title = ((media.get("title") or {}).get("english")
+                 or (media.get("title") or {}).get("romaji") or "").strip()
+        airing = entry.get("airingAt")
+        if not title or not airing or title.lower() in seen:
+            continue
+        seen.add(title.lower())
+        rows.append((int(media.get("popularity") or 0), title,
+                     int(entry.get("episode") or 0), int(airing),
+                     (media.get("coverImage") or {}).get("extraLarge")))
+    if len(rows) < 3:
+        return None
+    rows.sort(key=lambda r: -r[0])
+    rows = rows[:5]
+    details = []
+    for _pop, title, episode, airing, _cover in rows:
+        when = datetime.fromtimestamp(airing, tz=TIMEZONE)
+        day = "اليوم" if when.date() == now.date() else "غدًا"
+        details.append(f"{title} — الحلقة {episode} • {day} {when:%H:%M}")
+    return {
+        "link": f"evergreen:airing:{now:%Y-%m-%d}",
+        "title_en": "Upcoming episodes (AniList)",
+        "title_ar": "حلقات قادمة خلال 24 ساعة",
+        "anime_name": rows[0][1],
+        "news_type": "episode",
+        "status": "جدول الحلقات",
+        "source": "AniList",
+        "post_body": ("أهم الحلقات المنتظرة في الساعات الجاية، "
+                      "مرتبة حسب الشعبية. وش راك تستنى أكثر؟ 👀"),
+        "details": details,
+        "image_url": rows[0][4],
+        "is_urgent": False,
+        "tier": "evergreen",
+    }
+
+
+def _fetch_evergreen_schedules(now: datetime) -> list:
+    query = """
+    query ($greater: Int, $lesser: Int) {
+      Page(page: 1, perPage: 50) {
+        airingSchedules(airingAt_greater: $greater,
+                        airingAt_lesser: $lesser, sort: TIME) {
+          airingAt episode
+          media { isAdult popularity
+                  title { romaji english }
+                  coverImage { extraLarge } }
+        }
+      }
+    }"""
+    r = requests.post(
+        "https://graphql.anilist.co",
+        json={"query": query, "variables": {
+            "greater": int(now.timestamp()),
+            "lesser": int((now + timedelta(hours=24)).timestamp())}},
+        timeout=20)
+    r.raise_for_status()
+    return (((r.json().get("data") or {}).get("Page") or {})
+            .get("airingSchedules") or [])
+
+
+async def maybe_publish_evergreen(queue, history, bot) -> bool:
+    if not EVERGREEN_ENABLED:
+        return False
+    now = now_local()
+    if now.hour < 17:  # evening slots only
+        return False
+    link = f"evergreen:airing:{now:%Y-%m-%d}"
+    if any(h.get("link") == link for h in history):
+        return False
+    times = _published_times(history, queue)
+    if times and (now - times[-1]).total_seconds() < EVERGREEN_MIN_QUIET_HOURS * 3600:
+        return False
+    try:
+        item = build_evergreen_item(
+            await asyncio.to_thread(_fetch_evergreen_schedules, now), now)
+    except Exception as e:
+        logger.warning("Evergreen fetch failed: %s", e)
+        return False
+    if not item:
+        return False
+    if item.get("image_url"):
+        safe, _quota = check_image_safety(item["image_url"])
+        if not safe:
+            item["image_url"] = None  # designed no-image carousel instead
+    try:
+        slide_paths, _mode = await asyncio.to_thread(
+            export_slides, _build_news_payload_for_slides(item),
+            out_dir=SLIDES_WORK_DIR / "evergreen" / now.strftime("%Y%m%d"))
+        caption_html, plain = build_captions(item)
+        await _send_telegram_slides(bot, TELEGRAM_CHANNEL_ID, slide_paths,
+                                    caption_html)
+    except Exception as e:
+        logger.warning("Evergreen publish failed: %s", e)
+        return False
+    ig_ok, ig_err = False, "missing credentials"
+    if IG_USER_ID and IG_ACCESS_TOKEN:
+        ig_ok, ig_err, _blocked = await asyncio.to_thread(
+            publish_to_instagram_carousel, slide_paths, plain)
+    history.append({
+        "link": link, "title_en": item["title_en"],
+        "title_ar": item["title_ar"], "status": item["status"],
+        "news_type": "episode", "source": "AniList",
+        "media_mode": "carousel", "tg_published": True,
+        "ig_published": bool(ig_ok), "ig_error": "" if ig_ok else ig_err,
+        "published_at": now.isoformat(),
+    })
+    save_history(history)
+    logger.info("Published evergreen episodes carousel (IG ok=%s)", ig_ok)
+    return True
+
+
 async def process_queue():
     queue, history = load_queue(), load_history()
     if not queue:
+        bot = Bot(token=TELEGRAM_BOT_TOKEN, request=HTTPXRequest(connect_timeout=30, read_timeout=180, write_timeout=180, pool_timeout=30))
+        await maybe_publish_evergreen(queue, history, bot)
         return
     now = now_local()
     bot = Bot(token=TELEGRAM_BOT_TOKEN, request=HTTPXRequest(connect_timeout=30, read_timeout=180, write_timeout=180, pool_timeout=30))
@@ -1172,6 +1312,7 @@ async def process_queue():
     pending = [i for i in queue if not i.get("tg_published")
                and i.get("queue_state", "pending") == "pending"]
     if not pending:
+        await maybe_publish_evergreen(queue, history, bot)
         return
     pending.sort(key=lambda i: (0 if i.get("is_urgent") else 1,
                                 0 if i.get("tier", "regular") == "regular" else 1,
