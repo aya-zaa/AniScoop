@@ -1,20 +1,23 @@
 name: AniScoop Auto Publisher
 
-# Publishing slots are chosen for the Algerian/Arab audience peak hours
-# (Africa/Algiers = UTC+1, no DST):
-#   12:30 · 15:30 · 18:30 · 21:00 · 22:45  (Algiers)
-# GitHub cron is in UTC, hence the times below. Five runs a day keep
-# YouTube scanning and AI usage modest while hitting the hours when
-# fans are actually online. Manual runs stay available for testing.
+# Publishing slots (Africa/Algiers = UTC+1, no DST):
+#   09:30 · 12:30 · 15:30 · 18:30 · 21:00 · 22:45  (Algiers)
+# Primary trigger: cron-job.org calls workflow_dispatch exactly on each
+# slot, because GitHub's own scheduler can delay runs by hours.
+# The GitHub schedule below is only a BACKUP, 50 minutes after each slot.
+# A guard job skips the run if another run already started within the
+# last 75 minutes (and did not fail), and the concurrency group below
+# serialises runs, so the two triggers can never publish minutes apart.
 # The repository contains code only: bot state lives in the
 # Actions cache and Instagram slides are hosted outside GitHub.
 on:
   schedule:
-    - cron: "30 11 * * *" # 12:30 Algiers
-    - cron: "30 14 * * *" # 15:30 Algiers
-    - cron: "30 17 * * *" # 18:30 Algiers
-    - cron: "0 20 * * *"  # 21:00 Algiers
-    - cron: "45 21 * * *" # 22:45 Algiers
+    - cron: "20 9 * * *"  # 10:20 Algiers (backup for 09:30)
+    - cron: "20 12 * * *" # 13:20 Algiers (backup for 12:30)
+    - cron: "20 15 * * *" # 16:20 Algiers (backup for 15:30)
+    - cron: "20 18 * * *" # 19:20 Algiers (backup for 18:30)
+    - cron: "50 20 * * *" # 21:50 Algiers (backup for 21:00)
+    - cron: "35 22 * * *" # 23:35 Algiers (backup for 22:45)
   workflow_dispatch:
     inputs:
       dry_run:
@@ -28,13 +31,79 @@ on:
 
 permissions:
   contents: read # code only in the repo; state lives in the Actions cache
+  actions: read  # guard job lists recent runs of this workflow
 
+# One run at a time, ever: a second trigger queues behind the first and
+# the guard job then skips it, so two runs cannot publish back to back.
 concurrency:
   group: aniscoop-publisher
   cancel-in-progress: false
 
 jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - name: Skip if another run already covered this slot
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          def emit(value, why):
+              print(why)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"proceed={value}\n")
+
+          # Manual dry-runs are tests: always let them through.
+          if os.environ.get("DRY_RUN") == "true":
+              emit("true", "Dry run: guard bypassed.")
+              raise SystemExit
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          url = (f"https://api.github.com/repos/{repo}/actions/workflows/"
+                 "bot.yml/runs?per_page=10")
+          req = urllib.request.Request(url, headers={
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json"})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  runs = json.load(r).get("workflow_runs", [])
+          except Exception as e:  # never let the guard break publishing
+              emit("true", f"Guard API check failed ({e}); proceeding.")
+              raise SystemExit
+          now = datetime.now(timezone.utc)
+          for run in runs:
+              if run.get("id") == run_id:
+                  continue
+              started = run.get("run_started_at") or run.get("created_at")
+              if not started:
+                  continue
+              started = datetime.fromisoformat(started.replace("Z", "+00:00"))
+              if now - started > timedelta(minutes=75):
+                  continue
+              # A failed/cancelled neighbour does not cover the slot.
+              if run.get("conclusion") in ("failure", "cancelled",
+                                            "timed_out"):
+                  continue
+              emit("false",
+                   f"Run {run.get('id')} started {started:%H:%M} UTC "
+                   f"({run.get('status')}); this slot is already "
+                   "covered, skipping to avoid a duplicate run.")
+              raise SystemExit
+          emit("true", "No recent run covers this slot; proceeding.")
+          PY
+
   run-bot:
+    needs: guard
+    if: needs.guard.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -101,7 +170,7 @@ jobs:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-        run: python main.py
+        run: python main.py 2>&1 | tee "$RUNNER_TEMP/news.log"; test ${PIPESTATUS[0]} -eq 0
 
       - name: Run AniScoop Trailers
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
@@ -121,7 +190,7 @@ jobs:
           IG_API_VERSION: "v27.0"
           TRAILER_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
           TRAILER_FORCE: ${{ inputs.force_trailer == true && 'true' || 'false' }}
-        run: python trailers.py
+        run: python trailers.py 2>&1 | tee "$RUNNER_TEMP/trailers.log"; test ${PIPESTATUS[0]} -eq 0
 
       - name: Upload dry-run preview (slides + trailer frames)
         if: ${{ always() && inputs.dry_run == true }}
@@ -133,6 +202,35 @@ jobs:
             out_slides/dry_run/
           if-no-files-found: ignore
           retention-days: 3
+
+      # One admin note when a whole run published nothing, with the
+      # reason from the logs, so silence is never a mystery. Guard-
+      # skipped runs never reach here, so this cannot double-send.
+      - name: Alert admin if nothing was published
+        if: ${{ always() && inputs.dry_run != true }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$ADMIN_CHAT_ID" ]; then
+            echo "Admin alert not configured; skipping."
+            exit 0
+          fi
+          if grep -hqE "Published to Telegram|Published evergreen|Published carousel" \
+               "$RUNNER_TEMP/news.log" "$RUNNER_TEMP/trailers.log" 2>/dev/null; then
+            echo "Something was published; no admin alert."
+            exit 0
+          fi
+          REASON=$(grep -hE "No (news|trailer) publish this run" \
+            "$RUNNER_TEMP/news.log" "$RUNNER_TEMP/trailers.log" 2>/dev/null \
+            | tail -2 | sed 's/.*publish this run: //')
+          [ -n "$REASON" ] || REASON="لا خبر ولا تريلر مؤهل في هذا التشغيل"
+          curl -s -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${ADMIN_CHAT_ID}" \
+            --data-urlencode "text=🔕 AniScoop: تشغيل بلا نشر
+          السبب: ${REASON}" > /dev/null
+          echo "Admin alerted about quiet run."
 
       - name: Save bot state to Actions cache (never to the repository)
         if: ${{ always() && inputs.dry_run != true }}

@@ -64,8 +64,10 @@ TIMEZONE = os.getenv("TRAILER_TIMEZONE", "Africa/Algiers")
 MIN_GAP_SECONDS = int(_env_float("TRAILER_MIN_GAP_HOURS", 3) * 3600)
 GAP_SLACK_SECONDS = 15 * 60
 MAX_PER_DAY = _env_int("TRAILER_MAX_PER_DAY", 3)
-ACTIVE_START_HOUR = _env_int("TRAILER_ACTIVE_START", 12)
-ACTIVE_END_HOUR = _env_int("TRAILER_ACTIVE_END", 23)
+ACTIVE_START_HOUR = _env_int("TRAILER_ACTIVE_START", 9)
+# End at midnight so a trailer still waiting after 23:00 (e.g. the delayed
+# backup slot at 23:35) publishes instead of losing the whole slot.
+ACTIVE_END_HOUR = _env_int("TRAILER_ACTIVE_END", 24)
 QUEUE_MAX = 12
 ITEM_TTL_HOURS = 24 * 7
 STALE_PRIORITY_HOURS = 24

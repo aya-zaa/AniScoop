@@ -53,7 +53,7 @@ The repository contains code and static assets only. Runtime queues and history 
 
 ### Continuity
 
-When no strong news item has been published for an extended quiet period, AniScoop can publish an evening carousel of anime episodes scheduled for the next 24 hours, using AniList schedule data. This is limited to once per day and does not replace real news.
+When nothing has been published for 12 hours, AniScoop can publish a carousel of anime episodes scheduled for the next 24 hours, using AniList schedule data. This is limited to once per day, runs from the morning slot onward, and does not replace real news.
 
 ### AI providers
 
@@ -113,15 +113,18 @@ AniScoop/
 
 ## How it runs
 
-The GitHub Actions workflow runs five times a day at audience peak hours in **Africa/Algiers** time:
+AniScoop publishes six times a day at audience peak hours in **Africa/Algiers** time:
 
 | Local time |
 |---|
+| 09:30 |
 | 12:30 |
 | 15:30 |
 | 18:30 |
 | 21:00 |
 | 22:45 |
+
+An external cron service triggers the workflow (`workflow_dispatch`) exactly on each slot, because GitHub's built-in scheduler can delay runs by hours. The GitHub schedule in `bot.yml` is a backup that fires 50 minutes after each slot; a guard job skips it when another run already covered the slot, and a concurrency group serialises runs, so the two triggers never publish back to back. If a run publishes nothing, the admin receives one Telegram note with the reason.
 
 Each run executes the news pipeline and then the trailer pipeline. A manual workflow run is also available from the GitHub **Actions** tab, including a dry-run option that renders previews without publishing or saving bot state.
 

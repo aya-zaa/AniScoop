@@ -74,7 +74,7 @@ CHECK_INTERVAL_SECONDS = 1800
 NORMAL_GAP_SECONDS = int(float(os.getenv("NEWS_NORMAL_GAP_HOURS", "2.5")) * 3600)
 URGENT_GAP_SECONDS = int(float(os.getenv("NEWS_URGENT_GAP_MINUTES", "20")) * 60)
 MAX_NEWS_PER_DAY = int(os.getenv("NEWS_MAX_PER_DAY", "4"))
-RESERVE_AFTER_HOURS = float(os.getenv("NEWS_RESERVE_AFTER_HOURS", "10"))
+RESERVE_AFTER_HOURS = float(os.getenv("NEWS_RESERVE_AFTER_HOURS", "6"))
 MAX_RETRIES = 3
 MIN_FINAL_SCORE = float(os.getenv("NEWS_MIN_FINAL_SCORE", "10.5"))
 RESERVE_FINAL_SCORE = float(os.getenv("NEWS_RESERVE_FINAL_SCORE", "8.0"))
@@ -1337,12 +1337,13 @@ async def _try_instagram(bot, queue, history, item, slide_paths) -> bool:
 # --------------------------------------------------------------------------- #
 # Evergreen continuity: one designed "upcoming episodes" carousel when the
 # accounts would otherwise go quiet. Hard limits: at most once a day, only
-# in the evening slots, only if nothing was published for 20+ hours, and
-# never instead of a real pending news item (callers guarantee that).
-# Data: AniList public GraphQL (no key), popularity-ranked, adult filtered.
+# from the morning slot onward, only if nothing was published for 12+
+# hours, and never instead of a real pending news item (callers guarantee
+# that). Data: AniList public GraphQL (no key), popularity-ranked,
+# adult filtered.
 # --------------------------------------------------------------------------- #
 EVERGREEN_ENABLED = os.getenv("EVERGREEN_ENABLED", "true").lower() == "true"
-EVERGREEN_MIN_QUIET_HOURS = float(os.getenv("EVERGREEN_MIN_QUIET_HOURS", "20"))
+EVERGREEN_MIN_QUIET_HOURS = float(os.getenv("EVERGREEN_MIN_QUIET_HOURS", "12"))
 
 
 def build_evergreen_item(schedules: list, now: datetime) -> dict | None:
@@ -1416,7 +1417,7 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
     if not EVERGREEN_ENABLED:
         return False
     now = now_local()
-    if now.hour < 17:  # evening slots only
+    if now.hour < 9:  # morning slot onward; never in the small hours
         return False
     link = f"evergreen:airing:{now:%Y-%m-%d}"
     if any(h.get("link") == link for h in history):
