@@ -327,88 +327,326 @@ def _norm_title(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
-def _title_matches(query: str, names) -> bool:
-    """True when a catalogue title really is the queried anime."""
+def _match_score(query: str, names) -> int:
+    """How surely a catalogue entry is the queried title (0-100).
+
+    Exact romaji/english/synonym match wins; a title that merely
+    extends the query (sequel/movie entry) scores lower the more it
+    adds, so the plain series beats its spin-offs for a general
+    search while a specific season/movie query still finds its entry.
+    """
     q = _norm_title(query)
     if len(q) < 3:
-        return False
-    for name in names:
+        return 0
+    best = 0
+    for name in names or []:
         n = _norm_title(name or "")
-        if n and (n == q or n.startswith(q + " ") or q.startswith(n + " ")):
-            return True
-    return False
+        if not n:
+            continue
+        if n == q:
+            best = max(best, 100)
+        elif n.startswith(q + " "):
+            best = max(best, 88 - 3 * len(n[len(q):].split()))
+        elif q.startswith(n + " "):
+            best = max(best, 72 - 3 * len(q[len(n):].split()))
+    return best
 
 
-def _anilist_poster_candidates(anime_name: str) -> list[str]:
+def _title_matches(query: str, names) -> bool:
+    """True when a catalogue title really is the queried anime."""
+    return _match_score(query, names) >= 70
+
+
+def _dedupe(urls) -> list[str]:
     out = []
-    if not anime_name:
-        return out
-    try:
-        query = ("query ($s: String) { Page(perPage: 5) { media("
-                 "search: $s, type: ANIME, sort: POPULARITY_DESC) { "
-                 "title { romaji english } coverImage { extraLarge large } "
-                 "bannerImage } } }")
-        r = requests.post("https://graphql.anilist.co",
-                          json={"query": query, "variables": {"s": anime_name}},
-                          timeout=10)
-        for media in r.json()["data"]["Page"]["media"]:
-            titles = [media["title"].get("romaji"),
-                      media["title"].get("english")]
-            if not _title_matches(anime_name, titles):
-                continue
-            cover = media.get("coverImage") or {}
-            for url in (cover.get("extraLarge"), cover.get("large"),
-                        media.get("bannerImage")):
-                if url and url not in out:
-                    out.append(url)
-            break  # first verified match only
-    except Exception:
-        pass
-    return out
-
-
-def _jikan_candidates(anime_name: str) -> list[str]:
-    """Jikan posters whose title verifiably matches the anime."""
-    out = []
-    if not anime_name:
-        return out
-    try:
-        r = requests.get("https://api.jikan.moe/v4/anime",
-                         params={"q": anime_name, "limit": 5,
-                                 "order_by": "members", "sort": "desc"},
-                         timeout=10)
-        for anime in r.json().get("data", []):
-            names = [anime.get("title"), anime.get("title_english"),
-                     anime.get("title_japanese")]
-            names += [t.get("title") for t in anime.get("titles", [])]
-            if not _title_matches(anime_name, names):
-                continue
-            images = anime.get("images", {})
-            for fmt in ("jpg", "webp"):
-                url = images.get(fmt, {}).get("large_image_url")
-                if url and url not in out:
-                    out.append(url)
-            break  # first verified match only
-    except Exception:
-        pass
-    return out
-
-
-def _matched_poster_candidates(anime_name: str) -> list[str]:
-    out = _anilist_poster_candidates(anime_name)
-    for url in _jikan_candidates(anime_name):
-        if url not in out:
+    for url in urls or []:
+        if url and isinstance(url, str) and url.startswith("http") \
+                and url not in out:
             out.append(url)
     return out
 
 
-def check_image_safety(image_url, anime_name: str = "") -> tuple[bool, bool]:
+# --- Catalogue searches (AniList / Jikan / Kitsu, no API key) ------------ #
+# Every search verifies the entry's romaji/english/synonym titles
+# against the query before taking its artwork, so a similarly named
+# anime never supplies the picture.
+
+def _anilist_media_candidates(query: str) -> list[str]:
+    if not query:
+        return []
+    try:
+        gql = ("query ($s: String) { Page(perPage: 8) { media("
+               "search: $s, type: ANIME, sort: POPULARITY_DESC) { "
+               "title { romaji english } synonyms format "
+               "coverImage { extraLarge large } bannerImage } } }")
+        r = requests.post("https://graphql.anilist.co",
+                          json={"query": gql, "variables": {"s": query}},
+                          timeout=10)
+        best, best_score = None, 69
+        for media in r.json()["data"]["Page"]["media"]:
+            titles = [media["title"].get("romaji"),
+                      media["title"].get("english")]
+            titles += media.get("synonyms") or []
+            score = _match_score(query, titles)
+            if score > best_score:
+                best, best_score = media, score
+        if not best:
+            return []
+        cover = best.get("coverImage") or {}
+        return _dedupe([cover.get("extraLarge"), cover.get("large"),
+                        best.get("bannerImage")])
+    except Exception:
+        return []
+
+
+def _jikan_media_candidates(query: str, movie: bool = False) -> list[str]:
+    if not query:
+        return []
+    try:
+        params = {"q": query, "limit": 8, "order_by": "members",
+                  "sort": "desc"}
+        if movie:
+            params["type"] = "movie"
+        r = requests.get("https://api.jikan.moe/v4/anime",
+                         params=params, timeout=10)
+        best, best_score = None, 69
+        for anime in r.json().get("data", []):
+            names = [anime.get("title"), anime.get("title_english"),
+                     anime.get("title_japanese")]
+            names += [t.get("title") for t in anime.get("titles", [])]
+            names += anime.get("title_synonyms") or []
+            score = _match_score(query, names)
+            if score > best_score:
+                best, best_score = anime, score
+        if not best:
+            return []
+        images = best.get("images", {})
+        urls = [images.get(fmt, {}).get("large_image_url")
+                for fmt in ("jpg", "webp")]
+        # Extra official pictures for this exact entry (key visuals).
+        try:
+            pics = requests.get(
+                f"https://api.jikan.moe/v4/anime/{best['mal_id']}/pictures",
+                timeout=10)
+            for pic in pics.json().get("data", [])[:4]:
+                urls.append(pic.get("jpg", {}).get("large_image_url"))
+        except Exception:
+            pass
+        return _dedupe(urls)
+    except Exception:
+        return []
+
+
+def _kitsu_media_candidates(query: str) -> list[str]:
+    if not query:
+        return []
+    try:
+        r = requests.get(
+            "https://kitsu.io/api/edge/anime",
+            params={"filter[text]": query, "page[limit]": 8},
+            headers={"Accept": "application/vnd.api+json"}, timeout=10)
+        best, best_score = None, 69
+        for anime in r.json().get("data", []):
+            attrs = anime.get("attributes", {})
+            names = [attrs.get("canonicalTitle")]
+            names += list((attrs.get("titles") or {}).values())
+            names += attrs.get("abbreviatedTitles") or []
+            score = _match_score(query, names)
+            if score > best_score:
+                best, best_score = attrs, score
+        if not best:
+            return []
+        poster = best.get("posterImage") or {}
+        cover = best.get("coverImage") or {}
+        return _dedupe([poster.get("large"), poster.get("original"),
+                        cover.get("large"), cover.get("original")])
+    except Exception:
+        return []
+
+
+def _catalogue_candidates(queries, movie: bool = False) -> list[str]:
+    """Artwork for the first query that a catalogue verifies.
+
+    Queries are ordered most-specific first (exact season/movie title,
+    then phrasing variants); AniList, then Jikan, then Kitsu answer
+    each query before moving to a vaguer one.
+    """
+    for query in queries:
+        for finder in (_anilist_media_candidates,
+                       lambda q: _jikan_media_candidates(q, movie),
+                       _kitsu_media_candidates):
+            urls = finder(query)
+            if urls:
+                return urls
+    return []
+
+
+# --- Character artwork: the person the story is about -------------------- #
+
+def _character_name_matches(query: str, names) -> bool:
+    q = _norm_title(query)
+    if len(q) < 3:
+        return False
+    for name in names or []:
+        n = _norm_title(name or "")
+        if n and (n == q or n.split()[-1:] == [q]
+                  or q.split()[-1:] == [n]):
+            return True
+    return False
+
+
+def _anilist_character_candidates(character: str, anime: str) -> list[str]:
+    try:
+        gql = ("query ($s: String) { Page(perPage: 5) { characters("
+               "search: $s, sort: FAVOURITES_DESC) { "
+               "name { full alternative } image { large medium } "
+               "media(perPage: 10) { nodes { title { romaji english } "
+               "synonyms } } } } }")
+        r = requests.post("https://graphql.anilist.co",
+                          json={"query": gql,
+                                "variables": {"s": character}},
+                          timeout=10)
+        for char in r.json()["data"]["Page"]["characters"]:
+            names = [char["name"].get("full")]
+            names += char["name"].get("alternative") or []
+            if not _character_name_matches(character, names):
+                continue
+            if anime:
+                works = []
+                for node in (char.get("media") or {}).get("nodes", []):
+                    works += [node["title"].get("romaji"),
+                              node["title"].get("english")]
+                    works += node.get("synonyms") or []
+                if not _title_matches(anime, works):
+                    continue  # same name, different franchise
+            image = char.get("image") or {}
+            urls = _dedupe([image.get("large"), image.get("medium")])
+            if urls:
+                return urls
+    except Exception:
+        pass
+    return []
+
+
+def _jikan_character_candidates(character: str, anime: str) -> list[str]:
+    try:
+        r = requests.get("https://api.jikan.moe/v4/characters",
+                         params={"q": character, "limit": 5,
+                                 "order_by": "favorites", "sort": "desc"},
+                         timeout=10)
+        for char in r.json().get("data", []):
+            names = [char.get("name")] + (char.get("nicknames") or [])
+            if not _character_name_matches(character, names):
+                continue
+            if anime:
+                works = [(a.get("anime") or {}).get("title")
+                         for a in char.get("anime", [])]
+                if not _title_matches(anime, works):
+                    continue
+            images = char.get("images", {})
+            urls = _dedupe([images.get(fmt, {}).get("image_url")
+                            for fmt in ("jpg", "webp")])
+            if urls:
+                return urls
+    except Exception:
+        pass
+    return []
+
+
+def _kitsu_character_candidates(character: str, anime: str) -> list[str]:
+    try:
+        headers = {"Accept": "application/vnd.api+json"}
+        r = requests.get(
+            "https://kitsu.io/api/edge/characters",
+            params={"filter[name]": character, "page[limit]": 5},
+            headers=headers, timeout=10)
+        for char in r.json().get("data", []):
+            attrs = char.get("attributes", {})
+            names = [attrs.get("name")] + list(attrs.get("names") or {})
+            if not _character_name_matches(character, names):
+                continue
+            if anime:
+                rel = requests.get(
+                    "https://kitsu.io/api/edge/characters/"
+                    f"{char['id']}/media-characters",
+                    params={"include": "media", "page[limit]": 10},
+                    headers=headers, timeout=10)
+                works = []
+                for inc in rel.json().get("included", []):
+                    a = inc.get("attributes", {})
+                    works.append(a.get("canonicalTitle"))
+                    works += list((a.get("titles") or {}).values())
+                if not _title_matches(anime, works):
+                    continue
+            image = attrs.get("image") or {}
+            urls = _dedupe([image.get("original"), image.get("large")])
+            if urls:
+                return urls
+    except Exception:
+        pass
+    return []
+
+
+def _character_candidates(character: str, anime: str) -> list[str]:
+    for finder in (_anilist_character_candidates,
+                   _jikan_character_candidates,
+                   _kitsu_character_candidates):
+        urls = finder(character, anime)
+        if urls:
+            return urls
+    return []
+
+
+# --- What exactly is this story about? ----------------------------------- #
+
+def _ordinal(n: int) -> str:
+    suffix = "th" if 11 <= n % 100 <= 13 else \
+        {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _event_queries(anime: str, title_en: str, news_type: str = "",
+                   event_query: str = "") -> list[str]:
+    """Catalogue queries for the specific event, most exact first.
+
+    A new-season story searches the season's own entry, a film story
+    the film's entry; only when no specific entry exists does the
+    search fall back to the series poster.
+    """
+    queries = []
+    event_query = (event_query or "").strip()
+    if event_query and _norm_title(event_query) != _norm_title(anime):
+        queries.append(event_query)
+    season = _season_number(f"{title_en} {event_query}")
+    if season and anime:
+        queries += [f"{anime} {_ordinal(season)} Season",
+                    f"{anime} Season {season}",
+                    f"{anime} {season}"]
+    if (news_type or "").lower() == "movie" and anime and not queries:
+        queries.append(f"{anime} Movie")
+    return list(dict.fromkeys(queries))
+
+
+def _subjects_from_title(title_en: str) -> list[str]:
+    """Character names the headline itself names (AI list is primary)."""
+    out = []
+    for pattern in (r"\brole of ([A-Z][a-z]+(?: [A-Z][a-z]+)?)",
+                    r"\bcharacter ([A-Z][a-z]+(?: [A-Z][a-z]+)?)"):
+        m = re.search(pattern, title_en or "")
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def check_image_safety(image_url, anime_name: str = "",
+                       subject: str = "") -> tuple[bool, bool]:
     """(safe_and_relevant, rate_limited).
 
-    Family-friendly vision filter; when the anime is known the image
-    must also plausibly belong to it. Live-action photos, video-game
-    renders (e.g. armoured soldiers) and unrelated franchises are
-    rejected even when family-safe.
+    Family-friendly vision filter; the image must also plausibly be
+    of this story: the named character/event when known, else the
+    anime. Live-action photos, video-game renders (e.g. armoured
+    soldiers) and unrelated franchises are rejected even when
+    family-safe.
     """
     if not image_url:
         return False, False
@@ -420,14 +658,14 @@ def check_image_safety(image_url, anime_name: str = "") -> tuple[bool, bool]:
         data_url = (f"data:{content_type};base64,"
                     + base64.b64encode(img_resp.content).decode("utf-8"))
         relevance = ""
-        if anime_name:
+        if subject or anime_name:
+            target = subject or f'the anime "{anime_name}"'
             relevance = (
-                f' The news is about the anime "{anime_name}". Set '
-                "relevant=false if the image does not plausibly depict "
-                "that anime/manga: unrelated characters or franchise, "
-                "live-action photography, or a video-game / CGI render "
-                "(e.g. armoured soldiers) that is not artwork from "
-                "this anime.")
+                f" The news is about {target}. Set relevant=false if "
+                "the image does not plausibly depict that: unrelated "
+                "characters or franchise, live-action photography, or "
+                "a video-game / CGI render (e.g. armoured soldiers) "
+                "that is not artwork from this anime.")
         messages = [{"role": "user", "content": [
             {"type": "text", "text": (
                 "Inspect this image strictly for a family-friendly anime "
@@ -444,57 +682,102 @@ def check_image_safety(image_url, anime_name: str = "") -> tuple[bool, bool]:
             max_tokens=150, role_label="vision")
         verdict = _extract_json_object(raw)
         ok = bool(verdict.get("safe", False))
-        if anime_name:
+        if subject or anime_name:
             ok = ok and bool(verdict.get("relevant", False))
         return ok, False
     except Exception as e:
         return False, _is_rate_limit_error(e)
 
 
-def _first_safe(candidates, anime_name=""):
-    """First family-safe (and relevant) candidate, preferring >=600px."""
-    sized = []
+def _first_safe(candidates, anime_name="", subject=""):
+    """First family-safe relevant candidate, in priority order.
+
+    Order is meaning here (character before poster, exact entry
+    before series), so a smaller on-topic image beats a larger
+    generic one; >=600px is preferred only within the same stage
+    when it comes first anyway. A safe small image is kept as
+    fallback while later candidates are checked.
+    """
+    fallback = None
     for url in candidates[:6]:
         img = load_image(url)  # tries upgraded full-size variant first
-        if img:
-            sized.append((img.width, url))
-    sized.sort(reverse=True)
-    fallback = None
-    for width, url in sized:
-        safe, _ = check_image_safety(upgrade_image_url(url), anime_name)
+        if not img:
+            continue
+        safe, _ = check_image_safety(upgrade_image_url(url), anime_name,
+                                     subject)
         if not safe:
-            safe, _ = check_image_safety(url, anime_name)
+            safe, _ = check_image_safety(url, anime_name, subject)
         if safe:
-            if width >= 600:
-                return url, width
-            fallback = fallback or (url, width)
+            if img.width >= 600:
+                return url, img.width
+            fallback = fallback or (url, img.width)
     return fallback if fallback else (None, 0)
 
 
 def get_best_safe_image(entry, title_en, anime_name: str = "",
-                        source_name: str = "") -> tuple[str | None, int]:
-    """Relevant family-safe image; returns (url, width).
+                        source_name: str = "", news_type: str = "",
+                        subjects=None, event_query: str = ""
+                        ) -> tuple[str | None, int]:
+    """Picture of this story itself; returns (url, width).
 
-    A verified AniList/Jikan poster for the extracted anime name beats
-    the article image for supplementary sources (their pages mix in
-    unrelated imagery). For trusted sources the article image (RSS /
-    og:image only) is tried first but must pass the relevance check;
-    the matched poster is the fallback. No trustworthy image -> None,
-    and the carousel uses a designed identity cover instead of a
-    stranger's picture.
+    The bot goes and finds artwork instead of settling: (1) the
+    character the story names, verified to belong to this anime;
+    (2) the specific season/film entry's poster or key visual;
+    (3) the article's own image, only if vision confirms it really
+    shows this story; (4) the series poster as last artwork. The
+    designed identity cover is only for when every source fails —
+    the story itself is never dropped over its picture.
     """
     anime = (anime_name or "").strip() or _clean_anime_query(title_en)
-    posters = _matched_poster_candidates(anime)
-    article = extract_image_candidates(entry)
-    if source_name in SUPPLEMENTARY_SOURCES and posters:
-        url, width = _first_safe(posters, anime)
+    subjects = [s.strip() for s in (subjects or []) if s and s.strip()]
+    if not subjects:
+        subjects = _subjects_from_title(title_en)
+    movie = (news_type or "").lower() == "movie"
+    stages = []
+
+    for character in subjects[:2]:
+        stages.append((
+            f"character {character}",
+            lambda c=character: _character_candidates(c, anime),
+            f'the character {character} from the anime "{anime}"'))
+
+    event_qs = _event_queries(anime, title_en, news_type, event_query)
+    if event_qs:
+        stages.append((
+            "event entry",
+            lambda: _catalogue_candidates(event_qs, movie),
+            f'the anime "{event_qs[0]}"'))
+
+    # A poster/visual story's own article image IS the news; for
+    # trusted sources it outranks catalogue art. Supplementary
+    # sources mix in unrelated imagery, so theirs is tried after
+    # the catalogues and must pass the relevance check.
+    article_stage = ("article image",
+                     lambda: extract_image_candidates(entry),
+                     f'the anime "{anime}"' if not subjects else
+                     f'the character {subjects[0]} from "{anime}"')
+    if (news_type or "").lower() in ("poster", "trailer") \
+            and source_name not in SUPPLEMENTARY_SOURCES:
+        stages.insert(0, article_stage)
+    else:
+        stages.append(article_stage)
+
+    stages.append(("series poster",
+                   lambda: _catalogue_candidates([anime], movie),
+                   f'the anime "{anime}"'))
+
+    for label, finder, subject in stages:
+        try:
+            candidates = finder()
+        except Exception:
+            candidates = []
+        if not candidates:
+            continue
+        url, width = _first_safe(candidates, anime, subject)
         if url:
+            logger.info("Image for '%s': %s (%s, %dpx).",
+                        title_en, label, anime, width)
             return url, width
-    url, width = _first_safe(article, anime)
-    if url:
-        return url, width
-    if posters:
-        return _first_safe(posters, anime)
     logger.info("No relevant image for '%s' (%s); designed cover instead.",
                 title_en, anime)
     return None, 0
@@ -533,6 +816,8 @@ Return ONLY a valid JSON object with this exact schema:
   "news_type": "poster" or "season" or "movie" or "trailer" or "delay" or "cast" or "episode" or "manga" or "award" or "announcement" or "rumor",
   "status": "رسمي" or "إشاعة / غير رسمي" or "تأكيد / تحديث",
   "anime_name": "Official anime/manga name in Latin letters, or empty",
+  "image_subjects": ["Latin-letter names of characters this story is specifically about (cast/role/character news), else empty list"],
+  "image_event_query": "Exact catalogue title of the specific season/film this story announces (e.g. 'Jujutsu Kaisen 4th Season', 'One Piece Film Red'), else empty",
   "title_ar": "Strong concise Arabic headline (max 90 chars), no brackets, keep the anime name in Latin letters",
   "details": ["3 to 5 very short Arabic fact lines for a details slide"],
   "post_text": "Arabic post 50 to 90 words: one exciting hook sentence, blank line, 2-4 bullet points starting with '• ' with confirmed facts only (date, studio, platform, cast), blank line, one short question that invites comments. No URLs, no hashtags inside."
@@ -928,7 +1213,9 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             continue
 
         image_url, image_width = get_best_safe_image(
-            cand["entry"], title, ai.get("anime_name", ""), cand["source"])
+            cand["entry"], title, ai.get("anime_name", ""), cand["source"],
+            ai.get("news_type", ""), ai.get("image_subjects"),
+            ai.get("image_event_query", ""))
         # No trustworthy relevant image is not a reason to drop the
         # news: the carousel falls back to a designed identity cover
         # (still >= 2 slides) rather than an unrelated picture.
@@ -1795,7 +2082,9 @@ def dry_run_news() -> None:
     image_url = None
     try:
         image_url, _w = get_best_safe_image(
-            cand["entry"], title, ai.get("anime_name", ""), cand["source"])
+            cand["entry"], title, ai.get("anime_name", ""), cand["source"],
+            ai.get("news_type", ""), ai.get("image_subjects"),
+            ai.get("image_event_query", ""))
     except Exception as e:
         logger.warning("[dry] Image selection failed: %s", e)
     item = {
