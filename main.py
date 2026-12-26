@@ -11,7 +11,8 @@ Pipeline per run:
   5. Designed 1080x1350 JPEG carousel (>= 2 slides) -> Telegram album and
      the *same* carousel on Instagram. Instagram never falls back to a
      single undesigned image: if slide hosting fails, the item stays
-     queued for an Instagram retry and the admin is notified.
+     finalized as ig_failed_manual (never retried next run) and the
+     admin is notified once to post it manually from Telegram.
 """
 
 import argparse
@@ -1149,7 +1150,7 @@ def publish_to_instagram_carousel(slide_paths: list[Path], caption: str):
     if not urls or len(urls) < 2:
         return False, ("slide hosting unavailable (all external hosts failed) "
                        "— refusing single-image "
-                       "fallback, item stays queued for retry"), False
+                       "fallback"), False
 
     create_url = f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}/media"
     last_reason = "unknown error"
@@ -1218,10 +1219,11 @@ async def _notify_admin_ig_error(bot: Bot, title_ar: str, reason: str):
     try:
         await bot.send_message(
             chat_id=ADMIN_CHAT_ID,
-            text=("⚠️ تنبيه إنستغرام (AniScoop)\n\n"
-                  f"الخبر: {title_ar}\nالسبب: {reason}\n"
-                  "ملاحظة: تم النشر على تيليغرام، وسيُعاد نشر الكاروسيل "
-                  "على إنستغرام في الدورة القادمة."))
+            text=("⚠️ فشل نشر إنستغرام — يحتاج نشرًا يدويًا (AniScoop)\n\n"
+                  f"النوع: منشور خبر (كاروسيل)\nالعنوان: {title_ar}\n"
+                  f"السبب: {str(reason)[:300]}\n\n"
+                  "تم النشر على تيليغرام، ولن يُعاد النشر تلقائيًا في "
+                  "الدورة القادمة. انشريه يدويًا من قناة تيليغرام."))
     except Exception as e:
         logger.warning("Failed to send IG error alert to admin: %s", e)
 
@@ -1251,7 +1253,7 @@ async def _send_telegram_slides(bot: Bot, chat_id: str, slide_paths: list[Path],
 
 
 def _finalize_item(queue, history, item, ig_published, published_at,
-                   ig_error=""):
+                   ig_error="", ig_status=None):
     if item in queue:
         queue.remove(item)
     history.append({
@@ -1269,6 +1271,8 @@ def _finalize_item(queue, history, item, ig_published, published_at,
         "final_score": item.get("final_score"),
         "source": item.get("source"), "media_mode": "carousel",
         "tg_published": True, "ig_published": bool(ig_published),
+        "ig_status": ig_status or ("published" if ig_published
+                                   else "ig_failed_manual"),
         "ig_error": ig_error, "published_at": published_at,
     })
     save_queue(queue)
@@ -1313,7 +1317,10 @@ def _item_score(item) -> float:
 
 
 async def _try_instagram(bot, queue, history, item, slide_paths) -> bool:
-    """Attempt IG carousel; finalize or keep queued for retry."""
+    """Attempt IG carousel once. Telegram already succeeded, so any IG
+    failure (confirmed or uncertain) finalizes the item as
+    ig_failed_manual: it leaves the queue, is never retried next run,
+    and the admin is alerted once to post it manually."""
     _, plain_caption = build_captions(item)
     ig_ok, ig_err, blocked = await asyncio.to_thread(
         publish_to_instagram_carousel, slide_paths, plain_caption)
@@ -1322,15 +1329,13 @@ async def _try_instagram(bot, queue, history, item, slide_paths) -> bool:
         _finalize_item(queue, history, item, True, published_at)
         logger.info("Published carousel to Instagram: %s", item.get("title_ar"))
         return True
-    await _notify_admin_ig_error(bot, item.get("title_ar", ""), ig_err)
     item["ig_retries"] = item.get("ig_retries", 0) + 1
     item["last_ig_error"] = ig_err
-    if blocked or item["ig_retries"] >= MAX_RETRIES:
-        _finalize_item(queue, history, item, False, published_at, ig_error=ig_err)
-    else:
-        save_queue(queue)
-    logger.warning("Instagram carousel failed (%d/%d): %s",
-                   item["ig_retries"], MAX_RETRIES, ig_err)
+    _finalize_item(queue, history, item, False, published_at,
+                   ig_error=ig_err, ig_status="ig_failed_manual")
+    await _notify_admin_ig_error(bot, item.get("title_ar", ""), ig_err)
+    logger.warning("Instagram carousel failed, finalized for manual "
+                   "posting (no retry next run): %s", ig_err)
     return False
 
 
@@ -1456,10 +1461,14 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
         "title_ar": item["title_ar"], "status": item["status"],
         "news_type": "episode", "source": "AniList",
         "media_mode": "carousel", "tg_published": True,
-        "ig_published": bool(ig_ok), "ig_error": "" if ig_ok else ig_err,
+        "ig_published": bool(ig_ok),
+        "ig_status": "published" if ig_ok else "ig_failed_manual",
+        "ig_error": "" if ig_ok else ig_err,
         "published_at": now.isoformat(),
     })
     save_history(history)
+    if not ig_ok:
+        await _notify_admin_ig_error(bot, item["title_ar"], ig_err)
     logger.info("Published evergreen episodes carousel (IG ok=%s)", ig_ok)
     return True
 
@@ -1497,21 +1506,18 @@ async def process_queue():
         save_queue(queue)
         save_history(history)
 
-    # 1) Instagram retries for items already on Telegram.
-    for item in [i for i in queue if i.get("tg_published")][:1]:
-        slide_paths = [Path(p) for p in item.get("exported_slides", [])
-                       if Path(p).is_file()]
-        if len(slide_paths) < 2:
-            try:
-                slide_paths, _ = await asyncio.to_thread(
-                    export_slides, _build_news_payload_for_slides(item),
-                    out_dir=_slide_dir(item))
-                item["exported_slides"] = [str(p) for p in slide_paths]
-                save_queue(queue)
-            except Exception as e:
-                logger.warning("Slide re-render failed: %s", e)
-                continue
-        await _try_instagram(bot, queue, history, item, slide_paths)
+    # 1) Legacy items already on Telegram whose Instagram post failed in
+    # an earlier run: never retry them. Finalize as ig_failed_manual and
+    # alert the admin once to post manually from the channel.
+    for item in [i for i in queue if i.get("tg_published")]:
+        reason = item.get("last_ig_error") or "فشل نشر إنستغرام في دورة سابقة"
+        _finalize_item(queue, history, item, False,
+                       item.get("tg_published_at") or now_local().isoformat(),
+                       ig_error=reason, ig_status="ig_failed_manual")
+        await _notify_admin_ig_error(bot, item.get("title_ar", ""), reason)
+        logger.warning("Legacy Telegram-only item finalized for manual "
+                       "Instagram posting (no retry): %s",
+                       item.get("title_ar"))
 
     # 2) Best pending item first — urgent, then final score, then oldest.
     pending = [i for i in queue if not i.get("tg_published")
@@ -1574,7 +1580,10 @@ async def process_queue():
 
     if not (IG_USER_ID and IG_ACCESS_TOKEN):
         _finalize_item(queue, history, item, False, item["tg_published_at"],
-                       ig_error="missing credentials")
+                       ig_error="missing credentials",
+                       ig_status="ig_failed_manual")
+        await _notify_admin_ig_error(bot, item.get("title_ar", ""),
+                                     "missing credentials")
         return
     await _try_instagram(bot, queue, history, item, slide_paths)
 

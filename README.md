@@ -39,6 +39,7 @@ The repository contains code and static assets only. Runtime queues and history 
 - Family-safety checks for candidate images before selection.
 - Designed **1080×1350 JPEG carousels** with at least two slides: a cover, the full artwork, and a details slide when useful.
 - Publishing limits and spacing designed to avoid flooding the audience: up to four news posts per day by default, with shorter spacing for urgent items.
+- If a news post reaches Telegram but Instagram publishing fails, the item is finalized as `ig_failed_manual`, is not retried in later runs, and the admin receives one Telegram alert to post it manually from the channel. Trailer publishing keeps its existing retry behavior.
 
 ### Trailer pipeline
 
