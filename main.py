@@ -624,6 +624,9 @@ def _event_queries(anime: str, title_en: str, news_type: str = "",
         queries += [f"{anime} {_ordinal(season)} Season",
                     f"{anime} Season {season}",
                     f"{anime} {season}"]
+    if anime and re.search(r"final season", f"{title_en} {event_query}",
+                           re.I):
+        queries.append(f"{anime} Final Season")
     if (news_type or "").lower() == "movie" and anime and not queries:
         queries.append(f"{anime} Movie")
     return list(dict.fromkeys(queries))
@@ -641,14 +644,20 @@ def _subjects_from_title(title_en: str) -> list[str]:
 
 
 def check_image_safety(image_url, anime_name: str = "",
-                       subject: str = "") -> tuple[bool, bool]:
+                       subject: str = "",
+                       require_poster: bool = False) -> tuple[bool, bool]:
     """(safe_and_relevant, rate_limited).
 
     Family-friendly vision filter; the image must also plausibly be
     of this story: the named character/event when known, else the
     anime. Live-action photos, video-game renders (e.g. armoured
     soldiers) and unrelated franchises are rejected even when
-    family-safe.
+    family-safe. With require_poster (a poster/key-visual story)
+    vision must additionally confirm the image really is the
+    official poster/key visual of this anime/season — title/logo
+    lettering or official key-visual composition — so a screenshot,
+    fan art, manga panel or plain character portrait is never
+    published as "the poster".
     """
     if not image_url:
         return False, False
@@ -668,14 +677,28 @@ def check_image_safety(image_url, anime_name: str = "",
                 "characters or franchise, live-action photography, or "
                 "a video-game / CGI render (e.g. armoured soldiers) "
                 "that is not artwork from this anime.")
+        poster_rule = ""
+        if require_poster:
+            poster_rule = (
+                f" This story announces a poster/key visual for "
+                f"{subject or anime_name}. Set is_poster=true ONLY if "
+                "the image really is that official poster or key "
+                "visual: official artwork composed as a poster/key "
+                "visual, typically with the title/logo lettering, "
+                "release text or a deliberate promotional composition. "
+                "Set is_poster=false for an episode screenshot or "
+                "still, fan art, a manga panel/page, a plain "
+                "character portrait or cutout, merchandise, or a "
+                "poster of a different anime/season.")
         messages = [{"role": "user", "content": [
             {"type": "text", "text": (
                 "Inspect this image strictly for a family-friendly anime "
                 "news audience. Set safe=false for nudity, revealing "
                 "outfits, suggestive poses, ecchi/fanservice, gore or "
-                "explicit content." + relevance +
+                "explicit content." + relevance + poster_rule +
                 " Reply with ONLY a JSON object: "
-                "{\"safe\": true, \"relevant\": true} with booleans.")},
+                "{\"safe\": true, \"relevant\": true, "
+                "\"is_poster\": true} with booleans.")},
             {"type": "image_url", "image_url": {"url": data_url}},
         ]}]
         raw = _chat_completion_with_fallback(
@@ -686,6 +709,8 @@ def check_image_safety(image_url, anime_name: str = "",
         ok = bool(verdict.get("safe", False))
         if subject or anime_name:
             ok = ok and bool(verdict.get("relevant", False))
+        if require_poster:
+            ok = ok and bool(verdict.get("is_poster", False))
         return ok, False
     except Exception as e:
         return False, _is_rate_limit_error(e)
@@ -705,7 +730,8 @@ def _image_completeness(img) -> float:
     return area * portrait_bonus
 
 
-def _first_safe(candidates, anime_name="", subject=""):
+def _first_safe(candidates, anime_name="", subject="",
+                require_poster=False):
     """First family-safe relevant candidate, most complete first.
 
     Stage order is meaning (character before poster, exact entry
@@ -725,10 +751,14 @@ def _first_safe(candidates, anime_name="", subject=""):
     ranked.sort()
     fallback = None
     for _score, _pos, url, width in ranked:
+        # Portrait completeness ranking already puts a real poster
+        # ahead of landscape crops; a landscape candidate can still
+        # win when vision confirms it is the official key visual.
         safe, _ = check_image_safety(upgrade_image_url(url), anime_name,
-                                     subject)
+                                     subject, require_poster)
         if not safe:
-            safe, _ = check_image_safety(url, anime_name, subject)
+            safe, _ = check_image_safety(url, anime_name, subject,
+                                         require_poster)
         if safe:
             if width >= 600:
                 return url, width
@@ -755,47 +785,84 @@ def get_best_safe_image(entry, title_en, anime_name: str = "",
     if not subjects:
         subjects = _subjects_from_title(title_en)
     movie = (news_type or "").lower() == "movie"
-    stages = []
-
-    for character in subjects[:2]:
-        stages.append((
-            f"character {character}",
-            lambda c=character: _character_candidates(c, anime),
-            f'the character {character} from the anime "{anime}"'))
-
+    # A poster/key-visual story must end with the real official
+    # poster, verified as such — never any relevant picture passed
+    # off as the poster. Detect it from the headline too, since a
+    # season announcement can carry the new visual.
+    poster_story = (news_type or "").lower() == "poster" or bool(
+        re.search(r"\b(key visual|poster|visual)\b|بوستر|ملصق",
+                  title_en or "", re.I))
     event_qs = _event_queries(anime, title_en, news_type, event_query)
-    if event_qs:
-        stages.append((
-            "event entry",
-            lambda: _catalogue_candidates(event_qs, movie),
-            f'the anime "{event_qs[0]}"'))
-
-    # A poster/visual story's own article image IS the news; for
-    # trusted sources it outranks catalogue art. Supplementary
-    # sources mix in unrelated imagery, so theirs is tried after
-    # the catalogues and must pass the relevance check.
+    event_subject = f'the anime "{event_qs[0] if event_qs else anime}"'
     article_stage = ("article image",
                      lambda: extract_image_candidates(entry),
                      f'the anime "{anime}"' if not subjects else
                      f'the character {subjects[0]} from "{anime}"')
-    if (news_type or "").lower() in ("poster", "trailer") \
-            and source_name not in SUPPLEMENTARY_SOURCES:
-        stages.insert(0, article_stage)
+    # Stages: (label, finder, subject, require_poster)
+    character_stages = [(
+        f"character {c}",
+        (lambda c=c: _character_candidates(c, anime)),
+        f'the character {c} from the anime "{anime}"', False)
+        for c in subjects[:2]]
+    event_stage = ("event entry",
+                   lambda: _catalogue_candidates(event_qs, movie),
+                   event_subject, False) if event_qs else None
+    series_stage = ("series poster",
+                    lambda: _catalogue_candidates([anime], movie),
+                    f'the anime "{anime}"', False)
+    stages = []
+
+    if poster_story:
+        # 1) The real poster, verified as such: the article's own
+        # official image (og:image/RSS) usually IS the announced
+        # poster, then the season/film entry, then the series
+        # entry. An unconfirmed candidate moves to the next source;
+        # nothing is published as "the poster" without the explicit
+        # is_poster vision confirmation.
+        stages.append(("article poster", article_stage[1],
+                       event_subject, True))
+        if event_qs:
+            stages.append(("event entry poster", event_stage[1],
+                           event_subject, True))
+        stages.append(("series poster verified", series_stage[1],
+                       series_stage[2], True))
+        # 2) No poster could be confirmed (or none exists): another
+        # picture from the story itself, then the usual chain —
+        # named character, season/film entry, series poster — and
+        # the designed cover only as the last resort. The story is
+        # never dropped over its picture.
+        stages.append(("article image", article_stage[1],
+                       article_stage[2], False))
+        stages += character_stages
+        if event_stage:
+            stages.append(event_stage)
+        stages.append(series_stage)
     else:
-        stages.append(article_stage)
+        stages += character_stages
+        if event_stage:
+            stages.append(event_stage)
+        # A trailer story's own article image is the news; for
+        # trusted sources it outranks catalogue art. Supplementary
+        # sources mix in unrelated imagery, so theirs is tried
+        # after the catalogues and must pass the relevance check.
+        article = (article_stage[0], article_stage[1],
+                   article_stage[2], False)
+        if (news_type or "").lower() == "trailer" \
+                and source_name not in SUPPLEMENTARY_SOURCES:
+            stages.insert(0, article)
+        else:
+            stages.append(article)
+        stages.append(series_stage)
 
-    stages.append(("series poster",
-                   lambda: _catalogue_candidates([anime], movie),
-                   f'the anime "{anime}"'))
-
-    for label, finder, subject in stages:
+    for label, finder, subject, need_poster in stages:
         try:
             candidates = finder()
         except Exception:
             candidates = []
         if not candidates:
             continue
-        url, width = _first_safe(candidates, anime, subject)
+        url, width = _first_safe(candidates, anime, subject,
+                                 require_poster=need_poster)
         if url:
             logger.info("Image for '%s': %s (%s, %dpx).",
                         title_en, label, anime, width)
