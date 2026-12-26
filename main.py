@@ -294,22 +294,14 @@ def extract_image_candidates(entry) -> list[str]:
         try:
             r = requests.get(link, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
             soup = BeautifulSoup(r.text, "html.parser")
+            # og:image only: scraping every <img> on the article page
+            # pulls related-story thumbnails (e.g. a Halo-style soldier
+            # photo on a One Piece story) that outrank the real poster
+            # by size. RSS media + summary images + og:image are the
+            # only article images tied to this story.
             og = soup.find("meta", property="og:image")
             if og:
                 add(og.get("content"))
-            for img in soup.find_all("img"):
-                src = img.get("src") or img.get("data-src") or ""
-                if any(skip in src.lower() for skip in
-                       ("logo", "icon", "avatar", "banner-ad", "pixel", ".svg")):
-                    continue
-                srcset = img.get("srcset") or ""
-                if srcset:  # largest srcset entry is usually the original
-                    parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
-                    if parts:
-                        add(parts[-1])
-                add(src)
-                if len(candidates) >= 8:
-                    break
         except Exception:
             pass
     return candidates
@@ -327,26 +319,97 @@ def _clean_anime_query(title_en: str) -> str:
     return " ".join(tokens[:4]) or " ".join(title_en.split()[:3])
 
 
-def _jikan_candidates(title_en: str) -> list[str]:
+SUPPLEMENTARY_SOURCES = {"ComicBook Anime", "Siliconera Anime",
+                         "Anime Herald"}
+
+
+def _norm_title(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _title_matches(query: str, names) -> bool:
+    """True when a catalogue title really is the queried anime."""
+    q = _norm_title(query)
+    if len(q) < 3:
+        return False
+    for name in names:
+        n = _norm_title(name or "")
+        if n and (n == q or n.startswith(q + " ") or q.startswith(n + " ")):
+            return True
+    return False
+
+
+def _anilist_poster_candidates(anime_name: str) -> list[str]:
     out = []
+    if not anime_name:
+        return out
     try:
-        r = requests.get("https://api.jikan.moe/v4/anime",
-                         params={"q": _clean_anime_query(title_en), "limit": 3,
-                                 "order_by": "members", "sort": "desc"},
-                         timeout=10)
-        for anime in r.json().get("data", []):
-            images = anime.get("images", {})
-            for fmt in ("jpg", "webp"):
-                url = images.get(fmt, {}).get("large_image_url")
+        query = ("query ($s: String) { Page(perPage: 5) { media("
+                 "search: $s, type: ANIME, sort: POPULARITY_DESC) { "
+                 "title { romaji english } coverImage { extraLarge large } "
+                 "bannerImage } } }")
+        r = requests.post("https://graphql.anilist.co",
+                          json={"query": query, "variables": {"s": anime_name}},
+                          timeout=10)
+        for media in r.json()["data"]["Page"]["media"]:
+            titles = [media["title"].get("romaji"),
+                      media["title"].get("english")]
+            if not _title_matches(anime_name, titles):
+                continue
+            cover = media.get("coverImage") or {}
+            for url in (cover.get("extraLarge"), cover.get("large"),
+                        media.get("bannerImage")):
                 if url and url not in out:
                     out.append(url)
+            break  # first verified match only
     except Exception:
         pass
     return out
 
 
-def check_image_safety(image_url) -> tuple[bool, bool]:
-    """(safe, rate_limited). Family-friendly vision filter."""
+def _jikan_candidates(anime_name: str) -> list[str]:
+    """Jikan posters whose title verifiably matches the anime."""
+    out = []
+    if not anime_name:
+        return out
+    try:
+        r = requests.get("https://api.jikan.moe/v4/anime",
+                         params={"q": anime_name, "limit": 5,
+                                 "order_by": "members", "sort": "desc"},
+                         timeout=10)
+        for anime in r.json().get("data", []):
+            names = [anime.get("title"), anime.get("title_english"),
+                     anime.get("title_japanese")]
+            names += [t.get("title") for t in anime.get("titles", [])]
+            if not _title_matches(anime_name, names):
+                continue
+            images = anime.get("images", {})
+            for fmt in ("jpg", "webp"):
+                url = images.get(fmt, {}).get("large_image_url")
+                if url and url not in out:
+                    out.append(url)
+            break  # first verified match only
+    except Exception:
+        pass
+    return out
+
+
+def _matched_poster_candidates(anime_name: str) -> list[str]:
+    out = _anilist_poster_candidates(anime_name)
+    for url in _jikan_candidates(anime_name):
+        if url not in out:
+            out.append(url)
+    return out
+
+
+def check_image_safety(image_url, anime_name: str = "") -> tuple[bool, bool]:
+    """(safe_and_relevant, rate_limited).
+
+    Family-friendly vision filter; when the anime is known the image
+    must also plausibly belong to it. Live-action photos, video-game
+    renders (e.g. armoured soldiers) and unrelated franchises are
+    rejected even when family-safe.
+    """
     if not image_url:
         return False, False
     try:
@@ -356,46 +419,85 @@ def check_image_safety(image_url) -> tuple[bool, bool]:
         content_type = img_resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
         data_url = (f"data:{content_type};base64,"
                     + base64.b64encode(img_resp.content).decode("utf-8"))
+        relevance = ""
+        if anime_name:
+            relevance = (
+                f' The news is about the anime "{anime_name}". Set '
+                "relevant=false if the image does not plausibly depict "
+                "that anime/manga: unrelated characters or franchise, "
+                "live-action photography, or a video-game / CGI render "
+                "(e.g. armoured soldiers) that is not artwork from "
+                "this anime.")
         messages = [{"role": "user", "content": [
             {"type": "text", "text": (
-                "Inspect this anime image strictly for a family-friendly "
-                "audience. Set safe=false for nudity, revealing outfits, "
-                "suggestive poses, ecchi/fanservice, gore or explicit "
-                "content. Reply with ONLY a JSON object: "
-                "{\"safe\": true} or {\"safe\": false}.")},
+                "Inspect this image strictly for a family-friendly anime "
+                "news audience. Set safe=false for nudity, revealing "
+                "outfits, suggestive poses, ecchi/fanservice, gore or "
+                "explicit content." + relevance +
+                " Reply with ONLY a JSON object: "
+                "{\"safe\": true, \"relevant\": true} with booleans.")},
             {"type": "image_url", "image_url": {"url": data_url}},
         ]}]
         raw = _chat_completion_with_fallback(
             messages, groq_models=[VISION_MODEL],
             openrouter_models=OPENROUTER_VISION_MODELS,
             max_tokens=150, role_label="vision")
-        return bool(_extract_json_object(raw).get("safe", False)), False
+        verdict = _extract_json_object(raw)
+        ok = bool(verdict.get("safe", False))
+        if anime_name:
+            ok = ok and bool(verdict.get("relevant", False))
+        return ok, False
     except Exception as e:
         return False, _is_rate_limit_error(e)
 
 
-def get_best_safe_image(entry, title_en) -> tuple[str | None, int]:
-    """Largest family-safe image; returns (url, width)."""
-    candidates = extract_image_candidates(entry)
-    for url in _jikan_candidates(title_en):
-        if url not in candidates:
-            candidates.append(url)
+def _first_safe(candidates, anime_name=""):
+    """First family-safe (and relevant) candidate, preferring >=600px."""
     sized = []
-    for url in candidates[:8]:
+    for url in candidates[:6]:
         img = load_image(url)  # tries upgraded full-size variant first
         if img:
             sized.append((img.width, url))
     sized.sort(reverse=True)
     fallback = None
     for width, url in sized:
-        safe, _ = check_image_safety(upgrade_image_url(url))
+        safe, _ = check_image_safety(upgrade_image_url(url), anime_name)
         if not safe:
-            safe, _ = check_image_safety(url)
+            safe, _ = check_image_safety(url, anime_name)
         if safe:
             if width >= 600:
                 return url, width
             fallback = fallback or (url, width)
     return fallback if fallback else (None, 0)
+
+
+def get_best_safe_image(entry, title_en, anime_name: str = "",
+                        source_name: str = "") -> tuple[str | None, int]:
+    """Relevant family-safe image; returns (url, width).
+
+    A verified AniList/Jikan poster for the extracted anime name beats
+    the article image for supplementary sources (their pages mix in
+    unrelated imagery). For trusted sources the article image (RSS /
+    og:image only) is tried first but must pass the relevance check;
+    the matched poster is the fallback. No trustworthy image -> None,
+    and the carousel uses a designed identity cover instead of a
+    stranger's picture.
+    """
+    anime = (anime_name or "").strip() or _clean_anime_query(title_en)
+    posters = _matched_poster_candidates(anime)
+    article = extract_image_candidates(entry)
+    if source_name in SUPPLEMENTARY_SOURCES and posters:
+        url, width = _first_safe(posters, anime)
+        if url:
+            return url, width
+    url, width = _first_safe(article, anime)
+    if url:
+        return url, width
+    if posters:
+        return _first_safe(posters, anime)
+    logger.info("No relevant image for '%s' (%s); designed cover instead.",
+                title_en, anime)
+    return None, 0
 
 
 # --------------------------------------------------------------------------- #
@@ -825,14 +927,11 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             save_history(history)
             continue
 
-        image_url, image_width = get_best_safe_image(cand["entry"], title)
-        if not image_url and not is_high_priority_news(
-                {"title_en": title, "is_urgent": is_urgent}):
-            history.append({"link": link, "title_en": title,
-                            "status": "تخطي - بلا صورة آمنة"})
-            known_links.add(link)
-            save_history(history)
-            continue
+        image_url, image_width = get_best_safe_image(
+            cand["entry"], title, ai.get("anime_name", ""), cand["source"])
+        # No trustworthy relevant image is not a reason to drop the
+        # news: the carousel falls back to a designed identity cover
+        # (still >= 2 slides) rather than an unrelated picture.
 
         tier = "regular" if (final_score >= MIN_FINAL_SCORE or is_urgent) else "reserve"
         queue.append({
@@ -1608,7 +1707,8 @@ async def process_queue():
         return
 
     if item.get("image_url") and not item.get("image_verified"):
-        safe, quota_err = check_image_safety(item["image_url"])
+        safe, quota_err = check_image_safety(
+            item["image_url"], item.get("anime_name", ""))
         if safe:
             item["image_verified"] = True
             save_queue(queue)
@@ -1694,7 +1794,8 @@ def dry_run_news() -> None:
                        "original title instead: %s", e)
     image_url = None
     try:
-        image_url, _w = get_best_safe_image(cand["entry"], title)
+        image_url, _w = get_best_safe_image(
+            cand["entry"], title, ai.get("anime_name", ""), cand["source"])
     except Exception as e:
         logger.warning("[dry] Image selection failed: %s", e)
     item = {
