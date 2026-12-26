@@ -979,7 +979,9 @@ def _upload_temp_host(slide_paths: list[Path], endpoint: str,
                     data={"reqtype": "fileupload", **extra},
                     files={"fileToUpload": (path.name, fh, "image/jpeg")},
                     timeout=45,
-                    headers={"User-Agent": "AniScoop/1.0"})
+                    headers={"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/131.0 Safari/537.36")})
             url = (r.text or "").strip()
             if r.status_code != 200 or not url.startswith("https://"):
                 logger.warning("Temp host upload failed (%s): %s",
@@ -1015,7 +1017,9 @@ def _host_via_uguu(slide_paths: list[Path]) -> list[str] | None:
                 r = requests.post(
                     "https://uguu.se/upload?output=text",
                     files={"files[]": (path.name, fh, "image/jpeg")},
-                    timeout=45, headers={"User-Agent": "AniScoop/1.0"})
+                    timeout=45, headers={"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/131.0 Safari/537.36")})
             url = (r.text or "").strip().splitlines()[-1].strip() if r.text else ""
             if r.status_code != 200 or not url.startswith("https://"):
                 logger.warning("Uguu upload failed: %s", url[:160])
@@ -1037,7 +1041,9 @@ def _host_via_tmpfiles(slide_paths: list[Path]) -> list[str] | None:
                     "https://tmpfiles.org/api/v1/upload",
                     data={"expire": "21600"},
                     files={"file": (path.name, fh, "image/jpeg")},
-                    timeout=45, headers={"User-Agent": "AniScoop/1.0"})
+                    timeout=45, headers={"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/131.0 Safari/537.36")})
             page = ((r.json() or {}).get("data") or {}).get("url", "")
             if not page:
                 logger.warning("tmpfiles upload failed: %s", r.text[:160])
@@ -1072,32 +1078,53 @@ def _verify_public_jpegs(urls: list[str] | None) -> list[str] | None:
     return None
 
 
-def host_slides(slide_paths: list[Path]) -> list[str] | None:
-    """Public JPEG URLs for Instagram, hosted OUTSIDE the GitHub repo."""
-    urls = _verify_public_jpegs(_host_via_cloudinary(slide_paths))
-    if urls:
-        return urls
-    if PUBLIC_MEDIA_BASE_URL:
+def host_slides_named(slide_paths: list[Path],
+                      exclude: set[str] | None = None,
+                      ) -> tuple[list[str] | None, str]:
+    """Public JPEG URLs + host name, hosted OUTSIDE the GitHub repo.
+
+    Temporary hosts are unreliable from CI IPs (Catbox/Litterbox answer
+    "Invalid uploader", Uguu DNS fails, tmpfiles rate-limits), so every
+    host gets two attempts and the caller can ask for a *different*
+    host when Meta itself cannot fetch the first one's URLs.
+    """
+    exclude = exclude or set()
+    if "Cloudinary" not in exclude:
+        urls = _verify_public_jpegs(_host_via_cloudinary(slide_paths))
+        if urls:
+            return urls, "Cloudinary"
+    if PUBLIC_MEDIA_BASE_URL and "public-base" not in exclude:
         rel_urls = [f"{PUBLIC_MEDIA_BASE_URL}/"
                     f"{path.relative_to(BASE_DIR).as_posix()}"
                     for path in slide_paths]
         urls = _verify_public_jpegs(rel_urls)
         if urls:
-            return urls
+            return urls, "public-base"
         logger.warning("PUBLIC_MEDIA_BASE_URL slides not reachable; "
                        "falling back to temporary hosting.")
-    urls = _verify_public_jpegs(_host_via_litterbox(slide_paths))
-    if urls:
-        logger.info("Slides hosted temporarily on Litterbox (72h).")
-        return urls
-    for name, host in (("Uguu", _host_via_uguu),
-                       ("Catbox", _host_via_catbox),
-                       ("tmpfiles", _host_via_tmpfiles)):
-        urls = _verify_public_jpegs(host(slide_paths))
-        if urls:
-            logger.info("Slides hosted temporarily on %s (fallback).", name)
-            return urls
-    return None
+    # tmpfiles first: it is the only temp host that has actually
+    # accepted uploads from GitHub Actions runners so far.
+    for name, host in (("tmpfiles", _host_via_tmpfiles),
+                       ("Litterbox", _host_via_litterbox),
+                       ("Uguu", _host_via_uguu),
+                       ("Catbox", _host_via_catbox)):
+        if name in exclude:
+            continue
+        for attempt in (1, 2):
+            urls = _verify_public_jpegs(host(slide_paths))
+            if urls:
+                logger.info("Slides hosted temporarily on %s "
+                            "(attempt %d).", name, attempt)
+                return urls, name
+            logger.warning("Slide host %s attempt %d failed.",
+                           name, attempt)
+            time.sleep(3)
+    return None, ""
+
+
+def host_slides(slide_paths: list[Path]) -> list[str] | None:
+    urls, _name = host_slides_named(slide_paths)
+    return urls
 
 
 # --------------------------------------------------------------------------- #
@@ -1140,21 +1167,67 @@ def _is_ig_access_blocked(reason: str) -> bool:
     return "api access blocked" in low or "5258005" in low
 
 
+def _ig_preflight() -> str:
+    """Check token/account/quota before hosting anything.
+
+    Returns "" when publishing may proceed, else the exact Meta error
+    (expired token, API access blocked, quota exhausted, ...), so the
+    admin alert names the real cause instead of a hosting guess.
+    """
+    try:
+        r = requests.get(
+            f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}",
+            params={"fields": "id,username",
+                    "access_token": IG_ACCESS_TOKEN}, timeout=20).json()
+        if "error" in r:
+            return f"preflight: {_format_ig_error(r)}"
+        logger.info("Instagram preflight OK for @%s.",
+                    r.get("username", "?"))
+        q = requests.get(
+            f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}"
+            "/content_publishing_limit",
+            params={"fields": "quota_usage,config",
+                    "access_token": IG_ACCESS_TOKEN}, timeout=20).json()
+        data = (q.get("data") or [{}])[0]
+        usage = data.get("quota_usage")
+        total = (data.get("config") or {}).get("quota_total")
+        if usage is not None:
+            logger.info("Instagram publishing quota: %s/%s used.",
+                        usage, total)
+            if total and usage >= total:
+                return (f"preflight: publishing quota exhausted "
+                        f"({usage}/{total})")
+    except Exception as e:
+        logger.warning("Instagram preflight check failed (%s); "
+                       "continuing anyway.", e)
+    return ""
+
+
 def publish_to_instagram_carousel(slide_paths: list[Path], caption: str):
     """Publish the designed carousel. Returns (ok, reason, blocked)."""
     if not (IG_USER_ID and IG_ACCESS_TOKEN):
         return False, "IG_USER_ID or IG_ACCESS_TOKEN missing", False
     if len(slide_paths) < 2:
         return False, "carousel needs at least two slides", False
-    urls = host_slides(slide_paths)
-    if not urls or len(urls) < 2:
-        return False, ("slide hosting unavailable (all external hosts failed) "
-                       "— refusing single-image "
-                       "fallback"), False
+    preflight = _ig_preflight()
+    if preflight:
+        return False, preflight, _is_ig_access_blocked(preflight)
 
     create_url = f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}/media"
     last_reason = "unknown error"
-    for attempt in range(1, 3):
+    tried_hosts: set[str] = set()
+    for attempt in range(1, 4):
+        # Fresh URLs on a *different* host per attempt: retrying the
+        # same URLs Meta just failed to fetch never helps.
+        urls, host_name = host_slides_named(slide_paths,
+                                            exclude=tried_hosts)
+        if not urls or len(urls) < 2:
+            return False, ("slide hosting unavailable (all external "
+                           "hosts failed) — refusing single-image "
+                           "fallback"), False
+        tried_hosts.add(host_name)
+        logger.info("Instagram attempt %d with slides on %s.",
+                    attempt, host_name)
         try:
             children_ids = []
             for img_url in urls[:10]:

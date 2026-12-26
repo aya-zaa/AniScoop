@@ -192,6 +192,19 @@ jobs:
           TRAILER_FORCE: ${{ inputs.force_trailer == true && 'true' || 'false' }}
         run: python trailers.py 2>&1 | tee "$RUNNER_TEMP/trailers.log"; test ${PIPESTATUS[0]} -eq 0
 
+      # Run logs as a short-lived artifact: the exact Instagram/hosting
+      # error stays readable after the run without admin log access.
+      - name: Upload run logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: aniscoop-logs-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/news.log
+            ${{ runner.temp }}/trailers.log
+          if-no-files-found: ignore
+          retention-days: 3
+
       - name: Upload dry-run preview (slides + trailer frames)
         if: ${{ always() && inputs.dry_run == true }}
         uses: actions/upload-artifact@v4
