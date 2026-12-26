@@ -454,31 +454,25 @@ def _render_cover(slide, img, index, total) -> Image.Image:
 
 
 def _render_full(slide, img, index, total) -> Image.Image:
+    """The complete image, as it is, whatever its dimensions.
+
+    The artwork is scaled to the largest size that fits the whole
+    1080x1350 slide without cropping: a portrait poster fills the
+    slide almost edge to edge, a landscape visual fills the width.
+    The blurred backdrop only shows in whatever space is left over;
+    there is no extra margin, frame or shrink around the picture.
+    """
     accent = _hex_to_rgb(slide["accent"])
     canvas = _designed_background(img, accent)
+    if img is not None:
+        fitted = ImageOps.contain(_enhance(img), (SLIDE_W, SLIDE_H),
+                                  Image.LANCZOS)
+        x = (SLIDE_W - fitted.width) // 2
+        y = (SLIDE_H - fitted.height) // 2
+        canvas.paste(fitted, (x, y))
     _paste_logo_chip(canvas, 48, 44, height=88)
     draw = ImageDraw.Draw(canvas, "RGBA")
     _draw_badge(draw, SLIDE_W - 48, 52, slide["badge"], accent)
-    if img is not None:
-        top, bottom, side = 176, SLIDE_H - 128, 56
-        fitted = ImageOps.contain(_enhance(img),
-                                  (SLIDE_W - side * 2, bottom - top), Image.LANCZOS)
-        x = (SLIDE_W - fitted.width) // 2
-        y = top + (bottom - top - fitted.height) // 2
-        shadow = Image.new("RGBA", (SLIDE_W, SLIDE_H), (0, 0, 0, 0))
-        ImageDraw.Draw(shadow).rounded_rectangle(
-            [x - 6, y - 6, x + fitted.width + 6, y + fitted.height + 6],
-            radius=28, fill=(0, 0, 0, 170))
-        canvas = Image.alpha_composite(
-            canvas.convert("RGBA"), shadow.filter(ImageFilter.GaussianBlur(18))
-        ).convert("RGB")
-        mask = Image.new("L", fitted.size, 0)
-        ImageDraw.Draw(mask).rounded_rectangle(
-            [0, 0, fitted.width, fitted.height], radius=24, fill=255)
-        canvas.paste(fitted, (x, y), mask)
-        draw = ImageDraw.Draw(canvas, "RGBA")
-        draw.rounded_rectangle([x, y, x + fitted.width, y + fitted.height],
-                               radius=24, outline=(255, 255, 255, 90), width=3)
     _draw_counter(draw, index, total)
     return canvas
 

@@ -458,8 +458,10 @@ def _kitsu_media_candidates(query: str) -> list[str]:
             return []
         poster = best.get("posterImage") or {}
         cover = best.get("coverImage") or {}
-        return _dedupe([poster.get("large"), poster.get("original"),
-                        cover.get("large"), cover.get("original")])
+        # Original first: the complete poster at its real dimensions,
+        # not a resized or cropped variant of it.
+        return _dedupe([poster.get("original"), poster.get("large"),
+                        cover.get("original"), cover.get("large")])
     except Exception:
         return []
 
@@ -689,28 +691,48 @@ def check_image_safety(image_url, anime_name: str = "",
         return False, _is_rate_limit_error(e)
 
 
-def _first_safe(candidates, anime_name="", subject=""):
-    """First family-safe relevant candidate, in priority order.
+def _image_completeness(img) -> float:
+    """How complete/usable a candidate is as the slide's picture.
 
-    Order is meaning here (character before poster, exact entry
-    before series), so a smaller on-topic image beats a larger
-    generic one; >=600px is preferred only within the same stage
-    when it comes first anyway. A safe small image is kept as
-    fallback while later candidates are checked.
+    Within one stage, the full original artwork beats a cropped
+    variant of it: posters are portrait, while article/CDN versions
+    of the same poster are often landscape crops (e.g. 1200x630),
+    so portrait shape counts extra and raw area is capped at the
+    slide size so a huge banner cannot outrank a complete poster.
     """
-    fallback = None
-    for url in candidates[:6]:
+    area = min(img.width * img.height, 1080 * 1350)
+    portrait_bonus = 1.6 if img.height > img.width else 1.0
+    return area * portrait_bonus
+
+
+def _first_safe(candidates, anime_name="", subject=""):
+    """First family-safe relevant candidate, most complete first.
+
+    Stage order is meaning (character before poster, exact entry
+    before series), but within a stage candidates are ranked by
+    completeness — highest resolution at the poster's real
+    (portrait) dimensions before a landscape crop of the same art —
+    and only then vision-checked, so quota is spent on the best
+    picture first. A safe small image is kept as fallback while
+    later candidates are checked.
+    """
+    ranked = []
+    for position, url in enumerate(candidates[:6]):
         img = load_image(url)  # tries upgraded full-size variant first
-        if not img:
-            continue
+        if img:
+            ranked.append((-_image_completeness(img), position, url,
+                           img.width))
+    ranked.sort()
+    fallback = None
+    for _score, _pos, url, width in ranked:
         safe, _ = check_image_safety(upgrade_image_url(url), anime_name,
                                      subject)
         if not safe:
             safe, _ = check_image_safety(url, anime_name, subject)
         if safe:
-            if img.width >= 600:
-                return url, img.width
-            fallback = fallback or (url, img.width)
+            if width >= 600:
+                return url, width
+            fallback = fallback or (url, width)
     return fallback if fallback else (None, 0)
 
 
