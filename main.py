@@ -82,9 +82,9 @@ RESERVE_FINAL_SCORE = float(os.getenv("NEWS_RESERVE_FINAL_SCORE", "8.0"))
 MAX_AI_ANALYSES_PER_RUN = int(os.getenv("NEWS_MAX_AI_PER_RUN", "12"))
 QUEUE_MAX = 30
 
-client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+client = Groq(api_key=GROQ_API_KEY, timeout=60, max_retries=0) if GROQ_API_KEY else None
 openrouter_client = (
-    OpenAI(base_url="https://openrouter.ai/api/v1", api_key=OPENROUTER_API_KEY,
+    OpenAI(base_url="https://openrouter.ai/api/v1", api_key=OPENROUTER_API_KEY, timeout=60, max_retries=0,
            default_headers={"HTTP-Referer": "https://github.com/aya-zaa/AniScoop",
                             "X-Title": "AniScoop"})
     if OPENROUTER_API_KEY else None
@@ -207,10 +207,22 @@ def load_json(path, default):
         return default
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if not isinstance(data, list) or not all(
+                isinstance(x, dict) for x in data):
+            raise ValueError("state is not a list of objects")
+        return data
     except Exception as e:
-        logger.warning("Failed to load %s: %s", path, e)
-        return default
+        # Corrupt state treated as empty would reset dedupe, daily
+        # caps and gaps and could republish. Preserve the evidence
+        # and stop this cycle instead of starting from zero.
+        try:
+            os.replace(path, f"{path}.corrupt")
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Corrupt bot state {path} ({e}); kept as {path}.corrupt, "
+            "refusing to publish from a reset state") from e
 
 
 def save_json(path, data):
@@ -225,7 +237,7 @@ def load_history():
 
 
 def save_history(history):
-    save_json(HISTORY_FILE, history[-300:])
+    save_json(HISTORY_FILE, history[-1000:])  # dedupe window is 21 days
 
 
 def load_queue():
@@ -234,6 +246,28 @@ def load_queue():
 
 def save_queue(queue):
     save_json(QUEUE_FILE, queue)
+
+
+def _sanitize_error(text) -> str:
+    """Never let a token ride into logs, alerts or saved history."""
+    out = str(text)
+    for secret in (TELEGRAM_BOT_TOKEN, IG_ACCESS_TOKEN, GROQ_API_KEY,
+                   OPENROUTER_API_KEY):
+        if secret:
+            out = out.replace(secret, "***")
+    return re.sub(r"access_token=[^&\s'\"]+", "access_token=***", out)
+
+
+def _alert_admin_sync(text: str) -> None:
+    if not (TELEGRAM_BOT_TOKEN and ADMIN_CHAT_ID):
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            data={"chat_id": ADMIN_CHAT_ID, "text": text[:3500]},
+            timeout=15)
+    except Exception as e:
+        logger.warning("Admin alert failed: %s", _sanitize_error(e))
 
 
 # --------------------------------------------------------------------------- #
@@ -714,7 +748,11 @@ def check_image_safety(image_url, anime_name: str = "",
         img_resp = requests.get(image_url, timeout=15,
                                 headers={"User-Agent": "Mozilla/5.0"})
         img_resp.raise_for_status()
+        if len(img_resp.content) > 12 * 1024 * 1024:
+            return False, False
         content_type = img_resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
+        if not content_type.startswith("image/"):
+            return False, False
         data_url = (f"data:{content_type};base64,"
                     + base64.b64encode(img_resp.content).decode("utf-8"))
         relevance = ""
@@ -755,11 +793,13 @@ def check_image_safety(image_url, anime_name: str = "",
             openrouter_models=OPENROUTER_VISION_MODELS,
             max_tokens=150, role_label="vision")
         verdict = _extract_json_object(raw)
-        ok = bool(verdict.get("safe", False))
+        # Strict: the string "false" is truthy in Python and must
+        # never pass a safety verdict.
+        ok = verdict.get("safe") is True
         if subject or anime_name:
-            ok = ok and bool(verdict.get("relevant", False))
+            ok = ok and verdict.get("relevant") is True
         if require_poster:
-            ok = ok and bool(verdict.get("is_poster", False))
+            ok = ok and verdict.get("is_poster") is True
         return ok, False
     except Exception as e:
         return False, _is_rate_limit_error(e)
@@ -803,15 +843,24 @@ def _first_safe(candidates, anime_name="", subject="",
         # Portrait completeness ranking already puts a real poster
         # ahead of landscape crops; a landscape candidate can still
         # win when vision confirms it is the official key visual.
-        safe, _ = check_image_safety(upgrade_image_url(url), anime_name,
-                                     subject, require_poster)
-        if not safe:
-            safe, _ = check_image_safety(url, anime_name, subject,
-                                         require_poster)
-        if safe:
+        # Return the exact URL that passed: if the upgraded variant
+        # was rejected but the original accepted, the slide builder
+        # must not silently re-upgrade back to the rejected image.
+        accepted = None
+        for variant in dict.fromkeys([upgrade_image_url(url), url]):
+            safe, quota = check_image_safety(variant, anime_name,
+                                             subject, require_poster)
+            if safe:
+                accepted = variant
+                break
+            if quota:
+                # Quota out: stop burning calls; keep any fallback
+                # already verified instead of rejecting everything.
+                return fallback if fallback else (None, 0)
+        if accepted:
             if width >= 600:
-                return url, width
-            fallback = fallback or (url, width)
+                return accepted, width
+            fallback = fallback or (accepted, width)
     return fallback if fallback else (None, 0)
 
 
@@ -1003,12 +1052,36 @@ Content: {summary}
         openrouter_models=OPENROUTER_TEXT_MODELS, max_tokens=2000,
         role_label="text")
     data = _extract_json_object(raw)
+    # Strict schema: "false" as a string is truthy in Python, and a
+    # missing status must never default to official.
+    for key in ("should_publish", "is_duplicate_of_recent", "is_urgent"):
+        data[key] = data.get(key) is True
+    if data.get("news_type") not in (
+            "poster", "season", "movie", "trailer", "delay", "cast",
+            "episode", "manga", "award", "announcement", "rumor"):
+        data["news_type"] = "announcement"
+    if data.get("status") not in ("رسمي", "إشاعة / غير رسمي",
+                                  "تأكيد / تحديث"):
+        data["status"] = "إشاعة / غير رسمي"
+    if re.search(r"\b(rumor|rumour|leak|leaked|reportedly|allegedly)\b",
+                 title, re.I):
+        data["status"] = "إشاعة / غير رسمي"
+        if data["news_type"] == "announcement":
+            data["news_type"] = "rumor"
+    if re.search(r"\bspoilers?\b", title, re.I):
+        data["should_publish"] = False
+    for key in ("title_ar", "post_text", "anime_name",
+                "image_event_query", "duplicate_reason"):
+        if not isinstance(data.get(key), str):
+            data[key] = ""
+    for key in ("details", "image_subjects"):
+        value = data.get(key)
+        data[key] = [str(x) for x in value if isinstance(x, str)][:6] \
+            if isinstance(value, list) else []
     data["title_ar"] = fix_arabic_terms(
-        _clean_title_no_brackets(data.get("title_ar", title)))
-    if data.get("post_text"):
-        data["post_text"] = fix_arabic_terms(data["post_text"])
-    if data.get("details"):
-        data["details"] = [fix_arabic_terms(d) for d in data["details"]]
+        _clean_title_no_brackets(data.get("title_ar") or title))[:140]
+    data["post_text"] = fix_arabic_terms(data["post_text"])
+    data["details"] = [fix_arabic_terms(d) for d in data["details"]]
     return data
 
 
@@ -1278,7 +1351,10 @@ def _fingerprints_match(a: dict, b: dict) -> bool:
         return False
     overlap = len(core_a & core_b)
     containment = overlap / min(len(core_a), len(core_b))
-    # Same anime + same event core: phrasing-proof.
+    # Same anime + same event core: phrasing-proof. One-token titles
+    # (Frieren, Berserk) match on that single distinctive token.
+    if min(len(core_a), len(core_b)) == 1:
+        return overlap == 1
     return overlap >= 2 and containment >= 0.8
 
 
@@ -1418,9 +1494,14 @@ def _entry_published(entry) -> datetime | None:
 def gather_candidates(known_links: set[str]) -> list[dict[str, Any]]:
     trending = fetch_trending_titles()
     candidates = []
+    sources_ok = 0
     for source in RSS_SOURCES:
         try:
-            feed = feedparser.parse(source["url"])
+            resp = requests.get(source["url"], timeout=20, headers={
+                "User-Agent": "Mozilla/5.0 (AniScoop RSS reader)"})
+            resp.raise_for_status()
+            feed = feedparser.parse(resp.content)
+            sources_ok += 1
             if getattr(feed, "bozo", False) and not feed.entries:
                 logger.warning("Feed unreadable: %s", source["name"])
                 continue
@@ -1448,15 +1529,25 @@ def gather_candidates(known_links: set[str]) -> list[dict[str, Any]]:
                 })
         except Exception as e:
             logger.error("Feed error (%s): %s", source["name"], e)
-    candidates.sort(key=lambda c: (c["pre_score"] + c["source_weight"]),
-                    reverse=True)
+    if sources_ok == 0:
+        logger.error("All RSS sources failed this run")
+        _alert_admin_sync("⚠️ AniScoop: كل مصادر RSS فشلت في هذا "
+                          "التشغيل، ما كانش جمع أخبار.")
+    def _freshness(c):
+        if not c.get("published_at"):
+            return 0.0
+        age_h = (now_local() - datetime.fromisoformat(
+            c["published_at"])).total_seconds() / 3600
+        return 2.0 if age_h <= 6 else (1.0 if age_h <= 24 else -1.5)
+    candidates.sort(key=lambda c: (c["pre_score"] + c["source_weight"]
+                                   + _freshness(c)), reverse=True)
     return candidates
 
 
 def collect_news_to_queue(dry_run: bool = False) -> None:
     history, queue = load_history(), load_queue()
     known_links = {i.get("link") for i in history + queue}
-    known_records = history[-200:] + queue
+    known_records = history[-600:] + queue
     candidates = gather_candidates(known_links)
     logger.info("Candidates gathered: %d", len(candidates))
 
@@ -1609,6 +1700,7 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             "tier": tier, "queue_state": "pending",
             "retries": 0, "ig_retries": 0,
             "tg_published": False, "tg_published_at": None,
+            "published_at": cand.get("published_at"),
             "queued_at": now_local().isoformat(),
         })
         known_links.add(link)
@@ -1631,12 +1723,15 @@ def build_captions(item: dict) -> tuple[str, str]:
     """(telegram_html, plain) captions."""
     title = fix_arabic_terms(
         _clean_title_no_brackets(item.get("title_ar") or item.get("title_en", "")))
+    title = re.sub(r"#[^\s#]+|https?://\S+", "", title).strip()
     icon = _TYPE_ICONS.get(item.get("news_type", ""), "🔥")
     if item.get("is_urgent"):
         icon = "🚨"
     elif "إشاعة" in str(item.get("status", "")):
         icon = "👀"
     body = fix_arabic_terms(re.sub(r"#[^\s#]+", "", item.get("post_body") or ""))
+    body = re.sub(r"https?://\S+|www\.\S+", "", body)
+    body = body.replace("**", "").replace("__", "")
     body = re.sub(r"[ \t]{2,}", " ", body).strip()
     source_line = f"المصدر: {item['source']}" if item.get("source") else ""
     plain_parts = [f"{icon} {title}", body]
@@ -2020,10 +2115,16 @@ def publish_to_instagram_carousel(slide_paths: list[Path], caption: str):
                 continue
 
             for _ in range(3):  # publish may need a moment after FINISHED
-                r2 = requests.post(
-                    f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}/media_publish",
-                    data={"creation_id": creation_id,
-                          "access_token": IG_ACCESS_TOKEN}, timeout=60).json()
+                try:
+                    r2 = requests.post(
+                        f"https://graph.facebook.com/{IG_API_VERSION}/{IG_USER_ID}/media_publish",
+                        data={"creation_id": creation_id,
+                              "access_token": IG_ACCESS_TOKEN}, timeout=60).json()
+                except Exception as e:
+                    # The publish may have landed while the response
+                    # was lost: uncertain, never publish again.
+                    return False, (f"uncertain: media_publish response "
+                                   f"lost ({_sanitize_error(e)})"), False
                 if "id" in r2:
                     return True, "", False
                 last_reason = _format_ig_error(r2)
@@ -2031,12 +2132,16 @@ def publish_to_instagram_carousel(slide_paths: list[Path], caption: str):
                     return False, last_reason, True
                 time.sleep(10)
         except Exception as e:
-            last_reason = str(e)
+            last_reason = _sanitize_error(e)
         time.sleep(5)
     return False, last_reason, _is_ig_access_blocked(last_reason)
 
 
 async def _notify_admin_ig_error(bot: Bot, title_ar: str, reason: str):
+    reason = _sanitize_error(reason)
+    uncertain_note = ("\n\n⚠️ النتيجة غير مؤكدة: تحققي أولًا هل ظهر "
+                      "المنشور في Instagram قبل النشر اليدوي."
+                      if str(reason).startswith("uncertain") else "")
     if not ADMIN_CHAT_ID:
         return
     try:
@@ -2046,7 +2151,8 @@ async def _notify_admin_ig_error(bot: Bot, title_ar: str, reason: str):
                   f"النوع: منشور خبر (كاروسيل)\nالعنوان: {title_ar}\n"
                   f"السبب: {str(reason)[:300]}\n\n"
                   "تم النشر على تيليغرام، ولن يُعاد النشر تلقائيًا في "
-                  "الدورة القادمة. انشريه يدويًا من قناة تيليغرام."))
+                  "الدورة القادمة. انشريه يدويًا من قناة تيليغرام."
+                  + uncertain_note))
     except Exception as e:
         logger.warning("Failed to send IG error alert to admin: %s", e)
 
@@ -2058,18 +2164,19 @@ async def _send_telegram_slides(bot: Bot, chat_id: str, slide_paths: list[Path],
                                 caption_html: str):
     media_group, handles = [], []
     try:
+        # Caption always rides inside the album: a second message
+        # failing after the album landed used to re-send the album.
+        caption_html = caption_html[:1024]
         for idx, path in enumerate(slide_paths[:10]):
             fh = open(path, "rb")
             handles.append(fh)
-            if idx == 0 and len(caption_html) <= 1024:
+            if idx == 0:
                 media_group.append(InputMediaPhoto(
                     media=fh, caption=caption_html, parse_mode="HTML"))
             else:
                 media_group.append(InputMediaPhoto(media=fh))
-        await bot.send_media_group(chat_id=chat_id, media=media_group)
-        if len(caption_html) > 1024:
-            await bot.send_message(chat_id=chat_id, text=caption_html,
-                                   parse_mode="HTML")
+        sent = await bot.send_media_group(chat_id=chat_id, media=media_group)
+        return [m.message_id for m in sent]
     finally:
         for fh in handles:
             fh.close()
@@ -2126,6 +2233,16 @@ def _can_publish(item, history, queue) -> tuple[bool, str]:
     cap = MAX_NEWS_PER_DAY + (1 if item.get("is_urgent") else 0)
     if len(today) >= cap:
         return False, f"بلغنا الحد اليومي للأخبار ({cap})"
+    if item.get("is_urgent"):
+        urgent_today = sum(
+            1 for r in history + queue if r.get("is_urgent")
+            and r.get("tg_published")
+            and str(r.get("published_at") or r.get("tg_published_at") or "")
+            .startswith(now.strftime("%Y-%m-%d")))
+        if urgent_today >= 2:
+            return False, "بلغنا حد الأخبار العاجلة اليوم (2)"
+    if not item.get("is_urgent") and not (8 <= now.hour < 24):
+        return False, "خارج ساعات نشر الأخبار (8:00–24:00)"
     if times:
         gap = (now - times[-1]).total_seconds()
         needed = URGENT_GAP_SECONDS if item.get("is_urgent") else NORMAL_GAP_SECONDS
@@ -2191,6 +2308,8 @@ def build_evergreen_item(schedules: list, now: datetime) -> dict | None:
         airing = entry.get("airingAt")
         if not title or not airing or title.lower() in seen:
             continue
+        if int(entry.get("episode") or 0) <= 0:
+            continue
         seen.add(title.lower())
         rows.append((int(media.get("popularity") or 0), title,
                      int(entry.get("episode") or 0), int(airing),
@@ -2213,7 +2332,9 @@ def build_evergreen_item(schedules: list, now: datetime) -> dict | None:
         "status": "جدول الحلقات",
         "source": "AniList",
         "post_body": ("أهم الحلقات المنتظرة في الساعات الجاية، "
-                      "مرتبة حسب الشعبية. وش راك تستنى أكثر؟ 👀"),
+                      "مرتبة حسب الشعبية:\n" + "\n".join(
+                          f"• {d}" for d in details)
+                      + "\n\nوش راك تستنى أكثر؟ 👀"),
         "details": details,
         "image_url": rows[0][4],
         "is_urgent": False,
@@ -2249,7 +2370,7 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
     if not EVERGREEN_ENABLED:
         return False
     now = now_local()
-    if now.hour < 9:  # morning slot onward; never in the small hours
+    if not (9 <= now.hour < 22):  # daytime/evening only
         return False
     link = f"evergreen:airing:{now:%Y-%m-%d}"
     if any(h.get("link") == link for h in history):
@@ -2327,7 +2448,16 @@ async def process_queue():
         except ValueError:
             queued = now
         ttl = 24 if item.get("is_urgent") else (36 if item.get("tier") == "reserve" else 48)
-        if now - queued > timedelta(hours=ttl):
+        published_raw = item.get("published_at")
+        try:
+            published_dt = datetime.fromisoformat(published_raw) \
+                if published_raw else None
+            if published_dt and not published_dt.tzinfo:
+                published_dt = published_dt.replace(tzinfo=TIMEZONE)
+        except ValueError:
+            published_dt = None
+        too_old = published_dt and now - published_dt > timedelta(hours=96)
+        if too_old or now - queued > timedelta(hours=ttl):
             history.append({"link": item.get("link"),
                             "title_en": item.get("title_en"),
                             "status": "منتهي الصلاحية"})
@@ -2360,107 +2490,126 @@ async def process_queue():
     pending.sort(key=lambda i: (0 if i.get("is_urgent") else 1,
                                 0 if i.get("tier", "regular") == "regular" else 1,
                                 -_item_score(i), i.get("queued_at", "")))
-    item = pending[0]
-    ok, why = _can_publish(item, history, queue)
-    if not ok:
-        logger.info("No news publish this run: %s", why)
-        return
+    # Try candidates in order: one blocked/duplicate/rejected
+    # item must not silence the whole run.
+    for item in pending:
+        ok, why = _can_publish(item, history, queue)
+        if not ok:
+            if "احتياطي" in why or "العاجلة" in why:
+                continue
+            logger.info("No news publish this run: %s", why)
+            return
 
-    if item.get("image_url") and not item.get("image_hashes"):
-        item["image_hashes"] = image_hashes(item["image_url"])
-        save_queue(queue)
-    if is_duplicate_story(item.get("title_en", ""), history,
-                          item.get("post_body", ""),
-                          item.get("anime_name", ""),
-                          item.get("news_type", ""),
-                          subjects=item.get("image_subjects")):
-        queue.remove(item)
-        history.append({"link": item.get("link"),
-                        "title_en": item.get("title_en"),
-                        "status": "تخطي - خبر مكرر",
-                        "recorded_at": now_local().isoformat()})
-        save_queue(queue)
-        save_history(history)
-        logger.info("Blocked duplicate story at publish: %s",
-                    item.get("title_en"))
-        return
-    if image_already_used(item.get("image_hashes") or [], history):
-        event = (item.get("story_fingerprint") or {}).get("event") or \
-            story_fingerprint(item.get("title_en", ""),
+        if item.get("image_url") and not item.get("image_hashes"):
+            item["image_hashes"] = image_hashes(item["image_url"])
+            save_queue(queue)
+        if is_duplicate_story(item.get("title_en", ""), history,
                               item.get("post_body", ""),
                               item.get("anime_name", ""),
-                              item.get("news_type", ""))["event"]
-        if event == "poster":
-            # Same poster already published recently: never twice.
+                              item.get("news_type", ""),
+                              subjects=item.get("image_subjects")):
             queue.remove(item)
             history.append({"link": item.get("link"),
                             "title_en": item.get("title_en"),
-                            "status": "تكرار - نفس الصورة",
+                            "status": "تخطي - خبر مكرر",
                             "recorded_at": now_local().isoformat()})
             save_queue(queue)
             save_history(history)
-            logger.info("Blocked duplicate poster at publish: %s",
+            logger.info("Blocked duplicate story at publish: %s",
                         item.get("title_en"))
-            return
-        item["image_url"], item["image_hashes"] = None, []
-        item["image_verified"] = False
-        save_queue(queue)
-        logger.info("Duplicate image dropped at publish: %s",
-                    item.get("title_en"))
-
-    if item.get("image_url") and not item.get("image_verified"):
-        safe, quota_err = check_image_safety(
-            item["image_url"], item.get("anime_name", ""))
-        if safe:
-            item["image_verified"] = True
+            continue
+        if image_already_used(item.get("image_hashes") or [], history):
+            event = (item.get("story_fingerprint") or {}).get("event") or \
+                story_fingerprint(item.get("title_en", ""),
+                                  item.get("post_body", ""),
+                                  item.get("anime_name", ""),
+                                  item.get("news_type", ""))["event"]
+            if event == "poster":
+                # Same poster already published recently: never twice.
+                queue.remove(item)
+                history.append({"link": item.get("link"),
+                                "title_en": item.get("title_en"),
+                                "status": "تكرار - نفس الصورة",
+                                "recorded_at": now_local().isoformat()})
+                save_queue(queue)
+                save_history(history)
+                logger.info("Blocked duplicate poster at publish: %s",
+                            item.get("title_en"))
+                continue
+            item["image_url"], item["image_hashes"] = None, []
+            item["image_verified"] = False
             save_queue(queue)
-        elif quota_err:
-            return
-        elif is_high_priority_news(item):
-            item["image_url"] = None
-        else:
-            item["queue_state"] = "rejected_image"
+            logger.info("Duplicate image dropped at publish: %s",
+                        item.get("title_en"))
+
+        if item.get("image_url") and not item.get("image_verified"):
+            safe, quota_err = check_image_safety(
+                item["image_url"], item.get("anime_name", ""))
+            if safe:
+                item["image_verified"] = True
+                save_queue(queue)
+            elif quota_err:
+                return
+            elif is_high_priority_news(item):
+                item["image_url"] = None
+            else:
+                item["queue_state"] = "rejected_image"
+                save_queue(queue)
+                continue
+
+        try:
+            slide_paths, _mode = await asyncio.to_thread(
+                export_slides, _build_news_payload_for_slides(item),
+                out_dir=_slide_dir(item))
+        except Exception as e:
+            item["retries"] = item.get("retries", 0) + 1
+            if item["retries"] >= MAX_RETRIES:
+                item["queue_state"] = "failed_slides"
             save_queue(queue)
+            logger.warning("Slide export failed: %s", e)
+            continue
+
+        caption_html, _ = build_captions(item)
+        try:
+            await _send_telegram_slides(bot, TELEGRAM_CHANNEL_ID, slide_paths,
+                                        caption_html)
+        except Exception as e:
+            err = _sanitize_error(e)
+            if any(k in err.lower() for k in
+                   ("timed out", "timeout", "network", "connection")):
+                # Album may already be on the channel: never resend.
+                item["tg_published"] = True
+                item["tg_published_at"] = now_local().isoformat()
+                save_queue(queue)
+                _alert_admin_sync(
+                    "⚠️ AniScoop: إرسال Telegram غير مؤكد لخبر «"
+                    + str(item.get("title_ar", "")) + "» — تحققي من "
+                    "القناة، لن يُعاد الإرسال تلقائيًا. السبب: "
+                    + err[:200])
+                logger.warning("Telegram send uncertain, held: %s", err)
+                return
+            item["retries"] = item.get("retries", 0) + 1
+            if item["retries"] >= MAX_RETRIES:
+                item["queue_state"] = "failed"
+            save_queue(queue)
+            logger.warning("Telegram publish failed: %s", err)
             return
 
-    try:
-        slide_paths, _mode = await asyncio.to_thread(
-            export_slides, _build_news_payload_for_slides(item),
-            out_dir=_slide_dir(item))
-    except Exception as e:
-        item["retries"] = item.get("retries", 0) + 1
-        if item["retries"] >= MAX_RETRIES:
-            item["queue_state"] = "failed_slides"
+        item["tg_published"] = True
+        item["tg_published_at"] = now_local().isoformat()
+        item["exported_slides"] = [str(p) for p in slide_paths]
         save_queue(queue)
-        logger.warning("Slide export failed: %s", e)
-        return
+        logger.info("Published to Telegram: %s", item.get("title_ar"))
 
-    caption_html, _ = build_captions(item)
-    try:
-        await _send_telegram_slides(bot, TELEGRAM_CHANNEL_ID, slide_paths,
-                                    caption_html)
-    except Exception as e:
-        item["retries"] = item.get("retries", 0) + 1
-        if item["retries"] >= MAX_RETRIES:
-            item["queue_state"] = "failed"
-        save_queue(queue)
-        logger.warning("Telegram publish failed: %s", e)
-        return
-
-    item["tg_published"] = True
-    item["tg_published_at"] = now_local().isoformat()
-    item["exported_slides"] = [str(p) for p in slide_paths]
-    save_queue(queue)
-    logger.info("Published to Telegram: %s", item.get("title_ar"))
-
-    if not (IG_USER_ID and IG_ACCESS_TOKEN):
-        _finalize_item(queue, history, item, False, item["tg_published_at"],
-                       ig_error="missing credentials",
-                       ig_status="ig_failed_manual")
-        await _notify_admin_ig_error(bot, item.get("title_ar", ""),
-                                     "missing credentials")
-        return
-    await _try_instagram(bot, queue, history, item, slide_paths)
+        if not (IG_USER_ID and IG_ACCESS_TOKEN):
+            _finalize_item(queue, history, item, False, item["tg_published_at"],
+                           ig_error="missing credentials",
+                           ig_status="ig_failed_manual")
+            await _notify_admin_ig_error(bot, item.get("title_ar", ""),
+                                         "missing credentials")
+            return
+        await _try_instagram(bot, queue, history, item, slide_paths)
+        return  # one news post per run, as before
 
 
 def dry_run_news() -> None:
@@ -2545,15 +2694,29 @@ def main():
         return
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
     while True:
-        try:
-            if not args.publish_only:
+        failed = False
+        if not args.publish_only:
+            try:
                 collect_news_to_queue()
-            if not args.collect_only:
+            except Exception as e:
+                failed = True
+                logger.error("Collect error: %s", _sanitize_error(e),
+                             exc_info=True)
+                _alert_admin_sync(
+                    f"⚠️ AniScoop: فشل جمع الأخبار: {_sanitize_error(e)[:300]}")
+        if not args.collect_only:
+            try:
                 asyncio.run(process_queue())
-        except Exception as e:
-            logger.error("Cycle error: %s", e, exc_info=True)
+            except Exception as e:
+                failed = True
+                logger.error("Publish error: %s", _sanitize_error(e),
+                             exc_info=True)
+                _alert_admin_sync(
+                    f"⚠️ AniScoop: فشل نشر الأخبار: {_sanitize_error(e)[:300]}")
         if run_once or args.collect_only or args.publish_only:
-            break
+            # Honest exit code: a failed run must not look successful
+            # to the guard, or the backup slot gets suppressed.
+            raise SystemExit(1 if failed else 0)
         time.sleep(CHECK_INTERVAL_SECONDS)
 
 
