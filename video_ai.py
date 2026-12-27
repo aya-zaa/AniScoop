@@ -52,7 +52,8 @@ def _gemini_client():
     global _client
     if _client is None:
         from openai import OpenAI
-        _client = OpenAI(base_url=GEMINI_BASE_URL, api_key=GEMINI_API_KEY)
+        _client = OpenAI(base_url=GEMINI_BASE_URL, api_key=GEMINI_API_KEY,
+                         timeout=60, max_retries=0)
     return _client
 
 
@@ -113,7 +114,7 @@ def vision_is_safe(data: bytes, content_type: str = "image/jpeg"):
                 raise ValueError("no JSON in vision response")
             import json
             result = json.loads(raw[start:end])
-            return bool(result.get("safe", False))
+            return result.get("safe") is True  # "false" string is truthy
         except Exception as e:
             logger.warning("Gemini vision model %s failed: %s", model, e)
     return None
