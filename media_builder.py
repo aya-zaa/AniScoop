@@ -144,9 +144,11 @@ def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
     try:
         r = requests.get(url, timeout=timeout, headers=_UA)
         r.raise_for_status()
-        if len(r.content) < 3000:
+        if len(r.content) < 3000 or len(r.content) > 15 * 1024 * 1024:
             return None
         img = Image.open(io.BytesIO(r.content))
+        if img.width * img.height > 40_000_000:
+            return None
         img.load()
         return ImageOps.exif_transpose(img).convert("RGB")
     except Exception as e:
@@ -154,16 +156,17 @@ def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
         return None
 
 
-def load_image(source: str | None) -> Image.Image | None:
+def load_image(source: str | None, exact: bool = False) -> Image.Image | None:
     """Load an image from a URL or local path, preferring the largest variant."""
     if not source or not isinstance(source, str):
         return None
     source = source.strip()
     if source.startswith(("http://", "https://")):
         candidates = []
-        upgraded = upgrade_image_url(source)
-        if upgraded != source:
-            candidates.append(upgraded)
+        if not exact:
+            upgraded = upgrade_image_url(source)
+            if upgraded != source:
+                candidates.append(upgraded)
         candidates.append(source)
         best: Image.Image | None = None
         for url in candidates:
@@ -495,7 +498,7 @@ def _render_full(slide, img, index, total) -> Image.Image:
         _draw_badge(draw, SLIDE_W - 48, 52, slide["badge"], accent)
         _draw_counter(draw, index, total)
         return canvas
-    fitted = ImageOps.contain(_enhance(img), (SLIDE_W, SLIDE_H),
+    fitted = ImageOps.contain(img, (SLIDE_W, SLIDE_H),  # artwork as-is
                               Image.LANCZOS)
     x = (SLIDE_W - fitted.width) // 2
     y = (SLIDE_H - fitted.height) // 2
@@ -551,15 +554,26 @@ def export_slides(news: dict[str, Any],
     target_dir = Path(out_dir) if out_dir else OUT_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
     slides, mode = build_carousel_payload(news)
-    img = load_image(slides[0].get("image"))
+    # exact=True: the stored URL is the variant vision accepted;
+    # never silently swap in an unvetted upgraded variant.
+    img = load_image(slides[0].get("image"), exact=True)
     if slides[0].get("image") and img is None:
         logger.warning("Slide image could not be loaded; using designed background.")
+        for slide in slides:
+            if slide["kind"] == "full":
+                # Never an empty "full image" slide: show details.
+                slide["kind"] = "details"
+                slide["badge"] = "أهم التفاصيل"
+                if not slide.get("details"):
+                    slide["details"] = [slide["title"]]
     exported: list[Path] = []
     for slide in slides:
         canvas = _RENDERERS[slide["kind"]](slide, img, int(slide["index"]), len(slides))
         out_path = target_dir / f"{int(slide['index']):02d}_{slide['kind']}.jpg"
         canvas.save(out_path, "JPEG", quality=JPEG_QUALITY, subsampling=0,
                     optimize=True, progressive=False)
+        if out_path.stat().st_size > 8 * 1024 * 1024:
+            canvas.save(out_path, "JPEG", quality=82, optimize=True)
         exported.append(out_path)
     if len(exported) < 2:
         raise RuntimeError("فشل تصدير الكاروسيل: المطلوب صورتان على الأقل.")
