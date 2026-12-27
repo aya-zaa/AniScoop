@@ -71,10 +71,10 @@ ACTIVE_END_HOUR = _env_int("TRAILER_ACTIVE_END", 24)
 QUEUE_MAX = 12
 ITEM_TTL_HOURS = 24 * 7
 STALE_PRIORITY_HOURS = 24
-SCAN_PER_SOURCE = 10
+SCAN_PER_SOURCE = 15
 MAX_PUBLISH_ATTEMPTS_PER_RUN = 2
 MAX_RETRIES = 3
-HISTORY_KEEP = 300
+HISTORY_KEEP = 2000  # seen ids must outlive channel scan window
 
 # ============================== Video limits ==============================
 MIN_VIDEO_SECONDS = 10
@@ -147,10 +147,19 @@ def load_json(path, default):
         return default
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if not isinstance(data, list) or not all(
+                isinstance(x, dict) for x in data):
+            raise ValueError("state is not a list of objects")
+        return data
     except Exception as e:
-        logger.warning(f"Failed to load {path}: {e}")
-        return default
+        try:
+            os.replace(path, f"{path}.corrupt")
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Corrupt bot state {path} ({e}); kept as {path}.corrupt, "
+            "refusing to publish from a reset state") from e
 
 
 def save_json(path, data):
@@ -183,6 +192,21 @@ def ensure_state_files():
     for path in (QUEUE_FILE, HISTORY_FILE):
         if not os.path.exists(path):
             save_json(path, [])
+
+
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
+
+
+def _alert_admin(text):
+    if DRY_RUN or not (TELEGRAM_BOT_TOKEN and ADMIN_CHAT_ID):
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            data={"chat_id": ADMIN_CHAT_ID, "text": text[:3500]},
+            timeout=15)
+    except Exception as e:
+        logger.warning(f"Admin alert failed: {e}")
 
 
 def now_local():
@@ -282,7 +306,7 @@ def groq_client():
     global _groq
     if _groq is None:
         from groq import Groq
-        _groq = Groq(api_key=GROQ_API_KEY)
+        _groq = Groq(api_key=GROQ_API_KEY, timeout=60, max_retries=0)
     return _groq
 
 
@@ -306,16 +330,21 @@ def llm(prompt, max_tokens=2000):
             logger.warning(f"Gemini video AI failed, falling back: {e}")
     last = None
     providers = [("Groq", groq_client, TEXT_MODELS)]
+    dead = getattr(llm, "_dead_providers", None)
+    if dead is None:
+        dead = llm._dead_providers = set()
     if OPENROUTER_API_KEY:
         def _openrouter():
             from openai import OpenAI
-            return OpenAI(base_url="https://openrouter.ai/api/v1",
+            return OpenAI(base_url="https://openrouter.ai/api/v1", timeout=60, max_retries=0,
                           api_key=OPENROUTER_API_KEY,
                           default_headers={
                               "HTTP-Referer": "https://github.com/aya-zaa/AniScoop",
                               "X-Title": "AniScoop"})
         providers.append(("OpenRouter", _openrouter, OPENROUTER_TEXT_MODELS))
     for provider_name, make_client, models in providers:
+        if provider_name in dead:
+            continue
         for model in models:
             try:
                 r = make_client().chat.completions.create(
@@ -330,6 +359,9 @@ def llm(prompt, max_tokens=2000):
             except Exception as e:
                 last = e
                 logger.warning(f"{provider_name} model {model} failed: {e}")
+                if any(k in str(e) for k in ("429", "401", "403")):
+                    dead.add(provider_name)  # quota/auth: stop this run
+                    break
     raise RuntimeError(f"All text models failed: {last}")
 
 
@@ -363,7 +395,7 @@ def _vision_is_safe_once(data: bytes, content_type="image/jpeg"):
             max_tokens=150,
         )
         result = extract_json(r.choices[0].message.content.strip())
-        return bool(result.get("safe", False))
+        return result.get("safe") is True  # "false" string is truthy
     except Exception as e:
         logger.warning(f"Vision safety check failed: {e}")
         return None
@@ -372,7 +404,10 @@ def _vision_is_safe_once(data: bytes, content_type="image/jpeg"):
 # ============================== YouTube (yt-dlp) ==============================
 def _is_bot_block(msg):
     low = str(msg).lower()
-    return "not a bot" in low or "sign in to confirm" in low
+    return any(k in low for k in (
+        "not a bot", "sign in to confirm", "confirm you're not",
+        "please sign in", "login required", "age-restricted",
+        "http error 403"))
 
 
 def ydl_base_opts():
@@ -525,6 +560,7 @@ def write_srt(cues, path):
 def _translate_batch(texts):
     prompt = (
         "Translate these English anime-trailer subtitle lines into natural, concise Modern Standard Arabic. "
+        "trailer=إعلان ترويجي (never مقطورة), teaser=إعلان تشويقي, season=موسم, arc=أرك. "
         "Keep proper names (anime titles, characters) in Latin letters. Keep each line short. "
         "Return ONLY a JSON array of strings with EXACTLY "
         f"{len(texts)} items, in the same order, no commentary.\n\n"
@@ -533,7 +569,7 @@ def _translate_batch(texts):
     try:
         out = extract_json(llm(prompt, max_tokens=3000), "[")
         if isinstance(out, list) and len(out) == len(texts) and all(isinstance(x, str) for x in out):
-            return [x.strip() for x in out]
+            return [fix_arabic_terms(x.strip()) for x in out]
     except Exception as e:
         logger.warning(f"Subtitle batch translation failed: {e}")
     if len(texts) == 1:
@@ -626,7 +662,7 @@ def encode_tg(workdir, src, srt, crf=20, max_h=1080):
     return os.path.join(workdir, out)
 
 
-def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
+def _make_reel_overlay(workdir, kind, title_ar, hook_ar="", subs_used=True):
     """Transparent 1080x1920 overlay: badge + title in the top black band,
     AniScoop branding in the bottom black band. Nothing covers the video."""
     from PIL import Image, ImageDraw, ImageFont
@@ -660,7 +696,12 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
     hook = fix_arabic_terms(re.sub(r"\s+", " ", (hook_ar or "")).strip())
     title_y = 196
     if hook:
-        draw.text((540, 188), hook, font=font(66), fill=(255, 255, 255, 255),
+        hook_size = 66
+        while hook_size > 38 and draw.textlength(
+                hook, font=font(hook_size), direction="rtl",
+                language="ar") > 960:
+            hook_size -= 4
+        draw.text((540, 188), hook, font=font(hook_size), fill=(255, 255, 255, 255),
                   anchor="ma", direction="rtl", language="ar",
                   stroke_width=2, stroke_fill=(0, 0, 0, 180))
         title_y = 300
@@ -699,7 +740,8 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
 
     # Bottom band: Telegram CTA pill, then transparent logo + tagline.
     cta_font = font(40, "Bold")
-    cta_text = "التريلر الكامل مترجم في Telegram"
+    cta_text = ("التريلر الكامل مترجم في Telegram" if subs_used
+                else "التريلر الكامل في Telegram")
     cw = int(draw.textlength(cta_text, font=cta_font,
                              direction="rtl", language="ar")) + 76
     cta_y = 1920 - 104 - 150 - 96
@@ -746,7 +788,7 @@ def _has_audio_stream(workdir, src):
         return True
 
 
-def _make_reel_end_overlay(workdir, cta_y):
+def _make_reel_end_overlay(workdir, cta_y, subs_used=True):
     """Transparent overlay shown only in the last seconds of the Reel:
     a clear Telegram invitation in the black band, never over the scene."""
     from PIL import Image, ImageDraw, ImageFont
@@ -766,7 +808,7 @@ def _make_reel_end_overlay(workdir, cta_y):
     accent = (225, 29, 72, 255)
     draw.rounded_rectangle([90, cta_y, 990, cta_y + 210], radius=44,
                            fill=(10, 12, 18, 235), outline=accent, width=4)
-    draw.text((540, cta_y + 62), "التريلر الكامل مترجم", font=font(54),
+    draw.text((540, cta_y + 62), "التريلر الكامل مترجم" if subs_used else "التريلر الكامل", font=font(54),
               fill=(255, 255, 255, 255), anchor="mm",
               direction="rtl", language="ar")
     draw.text((540, cta_y + 148), "في Telegram — الرابط في البايو",
@@ -813,8 +855,9 @@ def _shift_srt(workdir, srt, start, seconds):
         write_srt(shifted, os.path.join(workdir, "ig_subs.srt"))
         return "ig_subs.srt"
     except Exception as e:
+        # Wrong-timing subtitles are worse than none.
         logger.warning(f"Reel subtitle shift failed: {e}")
-        return srt
+        return None
 
 
 def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
@@ -827,13 +870,13 @@ def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
         parts = header_text.split("—", 1)
         kind = kind or parts[0].strip()
         title_ar = parts[1].strip() if len(parts) > 1 else header_text
-    overlay = _make_reel_overlay(workdir, kind, title_ar, hook_ar=hook_ar)
+    overlay = _make_reel_overlay(workdir, kind, title_ar, hook_ar=hook_ar, subs_used=bool(srt))
     src_w, src_h, src_dur = probe(os.path.join(workdir, src))
     clip = float(clip_seconds or max(0.0, src_dur - start))
     fitted_h = min(1400.0, 1080.0 * src_h / src_w) if src_w else 608.0
     video_bottom = (1920 - fitted_h) / 2 + fitted_h
     cta_y = int(min(1920 - 250, video_bottom + 70))
-    end_overlay = _make_reel_end_overlay(workdir, cta_y)
+    end_overlay = _make_reel_end_overlay(workdir, cta_y, subs_used=bool(srt))
     end_from = max(0.0, clip - 2.5)
     # Fit the video between the header/footer bands (max height 1400),
     # burn subtitles on the video, pad to 9:16 black, then overlay text.
@@ -865,7 +908,7 @@ def encode_ig(workdir, src, srt, vertical=True, crf=20, pad_black=True,
     return os.path.join(workdir, out)
 
 
-def check_frames_safe(workdir, src, duration, points=(0.12, 0.35, 0.6, 0.85)):
+def check_frames_safe(workdir, src, duration, points=(0.03, 0.2, 0.4, 0.6, 0.8, 0.97)):
     for i, p in enumerate(points):
         name = f"frame_{i}.jpg"
         run_cmd([
@@ -974,7 +1017,10 @@ def tg_message_link(message_id):
 
 
 def _strip_hashtags(text):
-    return fix_arabic_terms(re.sub(r"#[^\s#]+", "", text or "")).strip()
+    out = re.sub(r"#[^\s#]+", "", text or "")
+    out = re.sub(r"https?://\S+|www\.\S+", "", out)
+    out = re.sub(r"@[A-Za-z0-9_.]+", "", out)
+    return fix_arabic_terms(out).strip()
 
 
 def build_tg_caption(item, used):
@@ -997,11 +1043,12 @@ def build_ig_reel_caption(item, used, tg_link):
     parts = [f"🎬 {clean_title}", _strip_hashtags(item["post_body"])]
     if note:
         parts.append(note)
+    translated = " مترجم" if used else ""
     if tg_link:
-        parts.append("📺 التريلر الكامل مترجم في Telegram، "
+        parts.append(f"📺 التريلر الكامل{translated} في Telegram، "
                      f"مع جدول الحلقات والبوسترات:\n{tg_link}")
     else:
-        parts.append("📺 التريلر الكامل مترجم في Telegram — الرابط في البايو")
+        parts.append(f"📺 التريلر الكامل{translated} في Telegram — الرابط في البايو")
     return "\n\n".join(parts)[:2200]
 
 
@@ -1036,7 +1083,12 @@ async def tg_send_video(item, media, caption_html):
             read_timeout=600, write_timeout=600, connect_timeout=30, pool_timeout=30,
         )
     if not short:
-        await bot.send_message(chat_id=TELEGRAM_CHANNEL_ID, text=caption_html, parse_mode="HTML")
+        try:
+            await bot.send_message(chat_id=TELEGRAM_CHANNEL_ID, text=caption_html[:4096], parse_mode="HTML")
+        except Exception as e:
+            # Video already landed; a caption failure must never
+            # cause the video to be sent again.
+            logger.warning(f"Telegram caption follow-up failed: {e}")
     return msg.message_id
 
 
@@ -1163,7 +1215,7 @@ def _host_reel_temp(path):
     gives up after ~35s, which kills longer (60s+) Reels with
     ProcessingFailedError even when the file is valid."""
     name = os.path.basename(path)
-    hosts = []
+    hosts = []  # sequential: stop at first fetchable host
     # tmpfiles first: it is the host that actually works from Actions.
     try:
         with open(path, "rb") as fh:
@@ -1187,11 +1239,23 @@ def _host_reel_temp(path):
                 "tmpfiles.org/", "tmpfiles.org/dl/", 1)))
     except Exception as e:
         logger.warning(f"Reel tmpfiles hosting failed: {e}")
+    def _fetchable(url):
+        try:
+            head = requests.head(url, timeout=30, allow_redirects=True)
+            ctype = head.headers.get("Content-Type", "")
+            return head.status_code == 200 and (
+                "video" in ctype or "octet-stream" in ctype)
+        except Exception:
+            return False
+    for label, url in hosts:
+        if _fetchable(url):
+            logger.info(f"Reel hosted temporarily on {label} for video_url.")
+            return url
+    hosts = []
     for label, endpoint, extra in (
             ("litterbox",
              "https://litterbox.catbox.moe/resources/internals/api.php",
-             {"time": "72h"}),
-            ("catbox", "https://catbox.moe/user/api.php", {})):
+             {"time": "72h"}),):  # no permanent catbox copy
         try:
             with open(path, "rb") as fh:
                 r = requests.post(
@@ -1206,17 +1270,10 @@ def _host_reel_temp(path):
         except Exception as e:
             logger.warning(f"Reel {label} hosting failed: {e}")
     for label, url in hosts:
-        try:
-            head = requests.head(url, timeout=30, allow_redirects=True)
-            ctype = head.headers.get("Content-Type", "")
-            if head.status_code == 200 and (
-                    "video" in ctype or "octet-stream" in ctype):
-                logger.info(f"Reel hosted temporarily on {label} for video_url.")
-                return url
-            logger.warning(f"Reel host {label} not fetchable as video "
-                           f"({head.status_code}, {ctype}).")
-        except Exception as e:
-            logger.warning(f"Reel host {label} check failed: {e}")
+        if _fetchable(url):
+            logger.info(f"Reel hosted temporarily on {label} for video_url.")
+            return url
+        logger.warning(f"Reel host {label} not fetchable as video.")
     return None
 
 
@@ -1229,8 +1286,12 @@ def _ig_publish_reel_url(video_url, caption, cover_url=None):
         data["cover_url"] = cover_url
     else:
         data["thumb_offset"] = "1000"
-    r1 = requests.post(f"{_ig_base()}/{IG_USER_ID}/media", data=data,
-                       timeout=60).json()
+    try:
+        r1 = requests.post(f"{_ig_base()}/{IG_USER_ID}/media", data=data,
+                           timeout=60).json()
+    except Exception as e:
+        return _ig_uncertain_result("create_container_url", str(e),
+                                    caption, None)
     cid = r1.get("id")
     if not cid:
         return False, {"stage": "create_container_url", "response": r1}
@@ -1268,7 +1329,9 @@ def ig_publish_reel(path, caption, cover_url=None):
             logger.warning(f"Reel video_url path failed, falling back "
                            f"to resumable: {info}")
         except Exception as e:
-            logger.warning(f"Reel video_url exception, falling back: {e}")
+            # Container may exist at Meta: never fall back blindly.
+            return False, {"stage": "video_url_exception",
+                           "response": str(e), "uncertain": True}
     last = None
     for attempt in range(1, 3):
         cid = None
@@ -1371,6 +1434,8 @@ def collect_trailers():
         except Exception as e:
             if _is_bot_block(e):
                 logger.error("YouTube blocked this server (bot check). Add a YT_COOKIES secret.")
+                _alert_admin("⚠️ AniScoop: YouTube حظر الخادم (فحص بوت) "
+                             "أثناء جمع التريلرات؛ قد تحتاج الكوكيز تجديدًا.")
                 break
             logger.warning(f"Source '{name}' failed: {e}")
             continue
@@ -1381,7 +1446,10 @@ def collect_trailers():
             if vid in known or len(queue) >= QUEUE_MAX:
                 continue
 
-            if not TRAILER_RE.search(title) or EXCLUDE_RE.search(title):
+            explicit = re.search(r"\b(trailer|teaser|pv)\b|予告|特報|本PV",
+                                 title, re.I)
+            if not TRAILER_RE.search(title) or (
+                    EXCLUDE_RE.search(title) and not explicit):
                 history.append({"video_id": vid, "title_en": title, "status": "تخطي - ليس إعلاناً"})
                 known.add(vid)
                 continue
@@ -1398,10 +1466,8 @@ def collect_trailers():
             live_status = meta.get("live_status")
             if live_status in ("is_live", "is_upcoming"):
                 continue
-            if live_status in ("was_live", "post_live"):
-                history.append({"video_id": vid, "title_en": title, "status": "تخطي - بث سابق"})
-                known.add(vid)
-                continue
+            # was_live/post_live is usually a finished Premiere of a
+            # real trailer: judge it by title/duration like any VOD.
 
             # Never publish an old trailer as if it were new. This also
             # protects the first run with empty state (cache cold start)
@@ -1435,7 +1501,7 @@ def collect_trailers():
             except Exception as ex:
                 logger.warning(f"Analysis failed for {vid}: {ex}")
                 continue
-            if not ai.get("should_publish"):
+            if ai.get("should_publish") is not True:
                 history.append({"video_id": vid, "title_en": title, "status": "تخطي"})
                 known.add(vid)
                 save_history(history)
@@ -1455,7 +1521,9 @@ def collect_trailers():
                 save_history(history)
                 continue
 
-            kind = ai.get("kind", "تريلر رسمي")
+            kind = ai.get("kind") if ai.get("kind") in (
+                "تريلر رسمي", "عرض تشويقي", "إعلان ترويجي",
+                "إعلان رسمي") else "إعلان ترويجي"
             title_ar = _clean_title_ar(ai.get("title_ar", title), kind)
             try:
                 hype_score = max(1, min(10, int(ai.get("hype_score", 5))))
@@ -1482,8 +1550,10 @@ def collect_trailers():
                 "kind": kind,
                 "hype_score": hype_score,
                 "popularity_score": popularity_score,
-                "post_body": ai.get("post_text", ""),
-                "hook_ar": (ai.get("hook_ar") or "").strip()[:60],
+                "post_body": ai.get("post_text") if isinstance(
+                    ai.get("post_text"), str) else "",
+                "hook_ar": (ai.get("hook_ar").strip()[:60]
+                            if isinstance(ai.get("hook_ar"), str) else ""),
                 "duration": dur,
                 "thumb_url": thumb_url,
                 "sub_mode": sub_mode,
@@ -1650,9 +1720,21 @@ async def publish_item(item, queue, history):
             try:
                 msg_id = await tg_send_video(item, media, build_tg_caption(item, used))
             except Exception as e:
+                if any(k in str(e).lower() for k in
+                       ("timed out", "timeout", "network", "connection")):
+                    _alert_admin("⚠️ AniScoop: إرسال تريلر Telegram غير "
+                                 f"مؤكد «{item.get('title_ar','')}» — "
+                                 "تحققي من القناة، لن يُعاد الإرسال.")
+                    _finalize(queue, history, item, "نُشر",
+                              tg_published=True, ig_published=False,
+                              ig_mode="tg_uncertain", subs_used=used,
+                              published_at=now_local().isoformat())
+                    return "published"
                 item["retries"] = item.get("retries", 0) + 1
                 if item["retries"] >= MAX_RETRIES:
                     _finalize(queue, history, item, "فشل - تيليغرام")
+                    _alert_admin("⚠️ AniScoop: فشل إرسال تريلر Telegram "
+                                 f"نهائيًا «{item.get('title_ar','')}»")
                     return "failed"
                 save_queue(queue)
                 return "retry"
@@ -1684,6 +1766,9 @@ async def publish_item(item, queue, history):
                 logger.warning(
                     f"Reel uncertain, retry disabled: {item['title_ar']} "
                     f"| {ig_info}")
+                _alert_admin("⚠️ AniScoop: ريل Instagram غير مؤكد "
+                             f"«{item['title_ar']}» — تحققي هل ظهر في "
+                             "الحساب؛ لن يُعاد نشره تلقائيًا.")
                 _finalize(
                     queue, history, item, "نُشر",
                     tg_published=True, ig_published=False,
@@ -1713,6 +1798,10 @@ async def publish_item(item, queue, history):
             )
             ig_how = "announce" if ig_ok else "failed"
 
+        if ig_mode != "off" and not ig_ok:
+            _alert_admin("⚠️ AniScoop: فشل Instagram للتريلر "
+                         f"«{item['title_ar']}» بعد كل المحاولات؛ "
+                         "تنشر في Telegram فقط.")
         _finalize(
             queue, history, item, "نُشر",
             tg_published=True, ig_published=bool(ig_ok), ig_mode=ig_how,
@@ -1746,8 +1835,9 @@ async def process_queue(force=False):
 
     # إعادة محاولة إنستغرام لعنصر واحد فقط في الدورة لتجنب التأخر الكبير
     ig_pending = [i for i in queue if i.get("tg_message_id")]
-    if ig_pending:
+    if ig_pending and (force or _in_active_hours(now.hour)):
         await publish_item(ig_pending[0], queue, history)
+        return  # one Instagram action per run; no back-to-back reel
 
     ok, why = can_publish_now(history, queue, now, force)
     if not ok:
