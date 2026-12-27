@@ -1664,9 +1664,11 @@ def _build_news_payload_for_slides(item: dict) -> dict:
         "type": "breaking" if item.get("is_urgent") else item.get("news_type", "announcement"),
         "title": fix_arabic_terms(_clean_title_no_brackets(
             item.get("title_ar") or item.get("title_en") or "خبر أنمي")),
-        "meta": " • ".join(meta_bits),
+        "meta": fix_arabic_terms(" • ".join(meta_bits)),
         "image": item.get("image_url"),
-        "details": item.get("details") or [],
+        # Old queue items predate the terminology fix: clean slide text
+        # at render time too, not only when the AI first writes it.
+        "details": [fix_arabic_terms(str(x)) for x in (item.get("details") or [])],
         "is_breaking": bool(item.get("is_urgent", False)),
         "is_popular": is_high_priority_news(item),
     }

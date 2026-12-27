@@ -657,7 +657,7 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
               anchor="mm", direction="rtl", language="ar")
 
     # Hook: the first thing a scroller reads, big and honest.
-    hook = re.sub(r"\s+", " ", (hook_ar or "")).strip()
+    hook = fix_arabic_terms(re.sub(r"\s+", " ", (hook_ar or "")).strip())
     title_y = 196
     if hook:
         draw.text((540, 188), hook, font=font(66), fill=(255, 255, 255, 255),
@@ -666,7 +666,7 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
         title_y = 300
 
     # Title, wrapped and centred under the badge (still in the black band).
-    title = re.sub(r"\s+", " ", (title_ar or "")).strip()
+    title = fix_arabic_terms(re.sub(r"\s+", " ", (title_ar or "")).strip())
     for size in (58, 52, 46, 40):
         title_font = font(size)
         raw_words = title.split()

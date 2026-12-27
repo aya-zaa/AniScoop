@@ -212,12 +212,35 @@ def is_high_priority_news(news: dict[str, Any]) -> bool:
     return matched_popular_anime(combined) is not None
 
 
+_TERM_FIXES = [
+    (r"المقطورات", "الإعلانات الترويجية"),
+    (r"المقطورة", "الإعلان الترويجي"),
+    (r"مقطورات", "إعلانات ترويجية"),
+    (r"مقطورة", "إعلان ترويجي"),
+    (r"إعلان الإعلان الترويجي", "الإعلان الترويجي"),
+    (r"(الإعلان الترويجي) الجديدة", r"\1 الجديد"),
+    (r"(إعلان ترويجي) جديدة", r"\1 جديد"),
+    (r"(الإعلان الترويجي الجديد) أُطلقت", r"\1 أُطلق"),
+    (r"طاقم الصوت", "طاقم الأداء الصوتي"),
+    (r"تاريخ الهواء", "موعد العرض"),
+]
+
+
+def fix_arabic_terms(text: Any) -> str:
+    """Correct literal mistranslations in any text drawn on a slide,
+    whatever path produced it (cover title, badge, meta, details)."""
+    out = str(text or "")
+    for pattern, repl in _TERM_FIXES:
+        out = re.sub(pattern, repl, out)
+    return out
+
+
 def _clean_details(details: Any) -> list[str]:
     if not isinstance(details, (list, tuple)):
         return []
     out = []
     for d in details:
-        text = re.sub(r"\s+", " ", str(d)).strip(" •-–—")
+        text = fix_arabic_terms(re.sub(r"\s+", " ", str(d)).strip(" •-–—"))
         if text:
             out.append(text[:140])
     return out[:5]
@@ -225,7 +248,7 @@ def _clean_details(details: Any) -> list[str]:
 
 def build_carousel_payload(news: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
     """Always at least two slides: cover + full image (or details)."""
-    title = str(news.get("title", "")).strip()
+    title = fix_arabic_terms(str(news.get("title", "")).strip())
     if not title:
         raise ValueError("عنوان الخبر مطلوب.")
     news_type = _normalize_text(str(news.get("type", "poster"))) or "poster"
@@ -233,11 +256,11 @@ def build_carousel_payload(news: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     is_breaking = bool(news.get("is_breaking")) or bool(news.get("is_urgent")) \
         or news_type in {"breaking", "urgent", "عاجل"}
     accent = "#dc2626" if is_breaking else str(news.get("accent") or rule["accent"])
-    badge = str(news.get("badge") or ("عاجل" if is_breaking else rule["badge"]))
+    badge = fix_arabic_terms(str(news.get("badge") or ("عاجل" if is_breaking else rule["badge"])))
     raw_image = news.get("image")
     image = raw_image.strip() if is_valid_image(raw_image) and isinstance(raw_image, str) else ""
     details = _clean_details(news.get("details"))
-    meta = str(news.get("meta", "")).strip()
+    meta = fix_arabic_terms(str(news.get("meta", "")).strip())
 
     slides: list[dict[str, Any]] = [
         {"index": 1, "kind": "cover", "badge": badge, "accent": accent,
@@ -254,13 +277,13 @@ def build_carousel_payload(news: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     for extra in news.get("extra_slides") or []:
         if not isinstance(extra, dict) or len(slides) >= 5:
             continue
-        extra_title = str(extra.get("title", "")).strip()
+        extra_title = fix_arabic_terms(str(extra.get("title", "")).strip())
         if not extra_title:
             continue
         slides.append({"index": len(slides) + 1, "kind": "details",
-                       "badge": str(extra.get("badge") or badge), "accent": accent,
+                       "badge": fix_arabic_terms(str(extra.get("badge") or badge)), "accent": accent,
                        "title": extra_title,
-                       "meta": str(extra.get("meta", "")).strip(), "image": image,
+                       "meta": fix_arabic_terms(str(extra.get("meta", "")).strip()), "image": image,
                        "details": _clean_details(extra.get("details")) or [extra_title]})
     if len(slides) < 2:
         raise ValueError("تعذر بناء شريحتين على الأقل.")

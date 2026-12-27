@@ -106,6 +106,15 @@
     <div class="grid" id="grid"></div>
 
     <script>
+      function fixTerms(t) {
+        return String(t || "")
+          .replaceAll("المقطورات", "الإعلانات الترويجية")
+          .replaceAll("المقطورة", "الإعلان الترويجي")
+          .replaceAll("مقطورات", "إعلانات ترويجية")
+          .replaceAll("مقطورة", "إعلان ترويجي")
+          .replaceAll("طاقم الصوت", "طاقم الأداء الصوتي")
+          .replaceAll("تاريخ الهواء", "موعد العرض");
+      }
       function svgPoster(title, sub, bg1, bg2, accent) {
         const svg = `
     <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1350" viewBox="0 0 1080 1350">
@@ -155,8 +164,8 @@
         <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
           <div class="cover-bg" style="background-image:url('${item.image}')"></div>
           <div class="cover-overlay">
-            <div class="top-bar">${logo}<div class="badge" style="background:${item.accent}">${item.badge}</div></div>
-            <div class="headline"><h1 class="title">${item.title}</h1><p class="meta">${item.meta}</p></div>
+            <div class="top-bar">${logo}<div class="badge" style="background:${item.accent}">${fixTerms(item.badge)}</div></div>
+            <div class="headline"><h1 class="title">${fixTerms(item.title)}</h1><p class="meta">${fixTerms(item.meta)}</p></div>
           </div><div class="counter">1 / ${total}</div>
         </div></div>
         <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
@@ -165,8 +174,8 @@
         <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
           <div class="details">
             <div class="top-bar" style="margin:-196px -24px 60px">${logo}<div class="badge" style="background:${item.accent}">أهم التفاصيل</div></div>
-            <h2>${item.title}</h2><div class="rule"></div>
-            <ul>${item.details.map(d => `<li>${d}</li>`).join("")}</ul>
+            <h2>${fixTerms(item.title)}</h2><div class="rule"></div>
+            <ul>${item.details.map(d => `<li>${fixTerms(d)}</li>`).join("")}</ul>
           </div><div class="counter">3 / ${total}</div>
         </div></div>`;
       }
