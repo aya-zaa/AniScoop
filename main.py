@@ -1009,11 +1009,22 @@ def _event_from_text(text: str) -> str | None:
     Order matters: a headline like "Final Season Announced With Teaser
     Visual, Voice Actor and Design" is a season announcement, not a
     trailer or cast story, and "Announced after season 2's finale" in a
-    summary must never turn it into a finale story.
+    summary must never turn it into a finale story. But an announcement
+    without a poster and a later official poster reveal are two
+    different stories: a headline whose main event is revealing the
+    poster/key visual is a poster story, even for the same season.
     """
     t = f" {(text or '').lower()} "
     if re.search(r"delay|postpon|تأجيل|تأجل", t):
         return "delay"
+    poster_word = r"(?:key visual|poster|visual|بوستر|ملصق)"
+    if re.search(poster_word + r"[^.]{0,40}\b(?:revealed|unveiled|"
+                 r"released|debuts?|shared|dropped)\b", t) or \
+            re.search(r"\b(?:reveals?|unveils?|shares?|drops?)\b[^.]{0,40}"
+                      + poster_word, t) or \
+            re.search(r"كشف[^.]{0,30}(?:بوستر|ملصق)|"
+                      r"(?:بوستر|ملصق)[^.]{0,20}رسمي", t):
+        return "poster"
     season = _season_number(t)
     announces = bool(re.search(
         r"announc|confirm|gets?\b|returns?\b|returning|sequel|"
@@ -1026,6 +1037,10 @@ def _event_from_text(text: str) -> str | None:
     if re.search(r"trailer|teaser trailer|promo(?:tional)? video|\bpv\b|"
                  r"تريلر|إعلان تشويقي", t):
         return "trailer"
+    if not announces and re.search(r"key visual|poster|بوستر|ملصق", t):
+        # "Final Season Official Poster" with no announcement verb is
+        # the poster reveal itself, not the season announcement.
+        return "poster"
     if _is_final_season(t) or season is not None:
         return "season_announcement"
     if re.search(r"finale|final episode|ends?\b|ending|النهاية|الأخيرة", t):
@@ -1142,11 +1157,14 @@ def _record_time(record: dict) -> datetime | None:
     return None
 
 
-# One announcement, many phrasings: a season announcement, its poster /
-# key-visual reveal and a generic announcement of the same season are the
-# same story. A later trailer, premiere date or delay is new news and
-# keeps its own event kind above.
-_ANNOUNCEMENT_FAMILY = {"season_announcement", "poster", "announcement"}
+# One announcement, many phrasings: a season announcement and a generic
+# announcement of the same season are the same story across sources.
+# A poster/key-visual reveal is NOT the announcement: announcing a
+# season (without a poster) and later revealing its official poster
+# are two stories, and both publish. Same poster from two sources is
+# still a duplicate via the shared "poster" event kind. A later
+# trailer, premiere date or delay is new news too.
+_ANNOUNCEMENT_FAMILY = {"season_announcement", "announcement"}
 
 
 def _events_equivalent(a: str, b: str) -> bool:
@@ -1214,6 +1232,72 @@ def is_duplicate_story(title: str, records: list[dict], summary: str = "",
 def _is_duplicate_story(title: str, known_titles: list[str]) -> bool:
     return is_duplicate_story(
         title, [{"title_en": t} for t in known_titles])
+
+
+# Same picture, second post = duplicate, whatever the wording. The
+# poster actually used is fingerprinted with perceptual hashes of the
+# full image and its likely crops (center/top/bottom squares, center
+# bands), so a resized or landscape-cropped copy of the same poster
+# still matches. An announcement without the poster, followed by the
+# official poster reveal, stays two stories; the same poster twice
+# is blocked.
+def _dhash(img) -> str:
+    gray = img.convert("L").resize((17, 16))
+    px = list(gray.getdata())
+    bits = 0
+    for row in range(16):
+        for col in range(16):
+            bits = (bits << 1) | (px[row * 17 + col]
+                                   > px[row * 17 + col + 1])
+    return f"{bits:064x}"
+
+
+def image_hashes(source) -> list[str]:
+    """Perceptual hashes of an image URL/path/PIL image and its crops."""
+    img = source if hasattr(source, "convert") else load_image(source)
+    if img is None:
+        return []
+    img = img.convert("RGB")
+    w, h = img.size
+    variants = [img]
+    side = min(w, h)
+    variants.append(img.crop(((w - side) // 2, (h - side) // 2,
+                              (w + side) // 2, (h + side) // 2)))
+    variants.append(img.crop(((w - side) // 2, 0, (w + side) // 2, side)))
+    variants.append(img.crop(((w - side) // 2, h - side,
+                              (w + side) // 2, h)))
+    band_h = min(h, max(1, int(w * 9 / 16)))
+    variants.append(img.crop((0, (h - band_h) // 2, w, (h + band_h) // 2)))
+    band_w = min(w, max(1, int(h * 9 / 16)))
+    variants.append(img.crop(((w - band_w) // 2, 0, (w + band_w) // 2, h)))
+    return sorted({_dhash(v) for v in variants})
+
+
+def _hashes_match(a: list[str], b: list[str]) -> bool:
+    for ha in a or []:
+        for hb in b or []:
+            try:
+                distance = bin(int(ha, 16) ^ int(hb, 16)).count("1")
+            except (TypeError, ValueError):
+                continue
+            if distance <= 20:  # <= ~8% of 256 bits: same picture/crop
+                return True
+    return False
+
+
+def image_already_used(hashes: list[str], records: list[dict],
+                       now: datetime | None = None) -> bool:
+    """True when this picture already ran in a recent queued/posted item."""
+    if not hashes:
+        return False
+    now = now or now_local()
+    for record in records:
+        when = _record_time(record)
+        if when and now - when > timedelta(days=DEDUPE_WINDOW_DAYS):
+            continue
+        if _hashes_match(hashes, record.get("image_hashes") or []):
+            return True
+    return False
 
 
 def _pre_score(title: str, summary: str, trending: set[str]) -> float:
@@ -1380,6 +1464,17 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
         # No trustworthy relevant image is not a reason to drop the
         # news: the carousel falls back to a designed identity cover
         # (still >= 2 slides) rather than an unrelated picture.
+        img_hashes = image_hashes(image_url) if image_url else []
+        if image_already_used(img_hashes, known_records):
+            # Same poster already ran in a recent post: duplicate,
+            # whatever this source's wording or event phrasing.
+            history.append({"link": link, "title_en": title,
+                            "status": "تكرار - نفس الصورة",
+                            "recorded_at": now_local().isoformat()})
+            known_links.add(link)
+            save_history(history)
+            logger.info("Skipped duplicate image: %s", title)
+            continue
 
         tier = "regular" if (final_score >= MIN_FINAL_SCORE or is_urgent) else "reserve"
         queue.append({
@@ -1395,6 +1490,7 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             "details": ai.get("details") or [],
             "source": cand["source"],
             "image_url": image_url, "image_width": image_width,
+            "image_hashes": img_hashes,
             "image_verified": bool(image_url),
             "is_urgent": is_urgent, "hype_score": hype,
             "popularity_score": popularity, "final_score": final_score,
@@ -1881,6 +1977,9 @@ def _finalize_item(queue, history, item, ig_published, published_at,
         "hype_score": item.get("hype_score", 5),
         "final_score": item.get("final_score"),
         "source": item.get("source"), "media_mode": "carousel",
+        "image_url": item.get("image_url"),
+        "image_hashes": item.get("image_hashes") or
+        (image_hashes(item["image_url"]) if item.get("image_url") else []),
         "tg_published": True, "ig_published": bool(ig_published),
         "ig_status": ig_status or ("published" if ig_published
                                    else "ig_failed_manual"),
@@ -2071,7 +2170,11 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
         "link": link, "title_en": item["title_en"],
         "title_ar": item["title_ar"], "status": item["status"],
         "news_type": "episode", "source": "AniList",
-        "media_mode": "carousel", "tg_published": True,
+        "media_mode": "carousel",
+        "image_url": item.get("image_url"),
+        "image_hashes": image_hashes(item["image_url"])
+        if item.get("image_url") else [],
+        "tg_published": True,
         "ig_published": bool(ig_ok),
         "ig_status": "published" if ig_ok else "ig_failed_manual",
         "ig_error": "" if ig_ok else ig_err,
@@ -2143,6 +2246,22 @@ async def process_queue():
     ok, why = _can_publish(item, history, queue)
     if not ok:
         logger.info("No news publish this run: %s", why)
+        return
+
+    if item.get("image_url") and not item.get("image_hashes"):
+        item["image_hashes"] = image_hashes(item["image_url"])
+        save_queue(queue)
+    if image_already_used(item.get("image_hashes") or [], history):
+        # Same poster already published recently: never run it twice.
+        queue.remove(item)
+        history.append({"link": item.get("link"),
+                        "title_en": item.get("title_en"),
+                        "status": "تكرار - نفس الصورة",
+                        "recorded_at": now_local().isoformat()})
+        save_queue(queue)
+        save_history(history)
+        logger.info("Blocked duplicate image at publish: %s",
+                    item.get("title_en"))
         return
 
     if item.get("image_url") and not item.get("image_verified"):
