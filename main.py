@@ -72,9 +72,9 @@ TIMEZONE = ZoneInfo(os.getenv("ANISCOOP_TIMEZONE", "Africa/Algiers"))
 
 # --- Publishing rhythm (Africa/Algiers audience peaks; see bot.yml cron) ---
 CHECK_INTERVAL_SECONDS = 1800
-NORMAL_GAP_SECONDS = int(float(os.getenv("NEWS_NORMAL_GAP_HOURS", "2.5")) * 3600)
+NORMAL_GAP_SECONDS = int(float(os.getenv("NEWS_NORMAL_GAP_HOURS", "2")) * 3600)
 URGENT_GAP_SECONDS = int(float(os.getenv("NEWS_URGENT_GAP_MINUTES", "20")) * 60)
-MAX_NEWS_PER_DAY = int(os.getenv("NEWS_MAX_PER_DAY", "4"))
+MAX_NEWS_PER_DAY = int(os.getenv("NEWS_MAX_PER_DAY", "6"))
 RESERVE_AFTER_HOURS = float(os.getenv("NEWS_RESERVE_AFTER_HOURS", "6"))
 MAX_RETRIES = 3
 MIN_FINAL_SCORE = float(os.getenv("NEWS_MIN_FINAL_SCORE", "10.5"))
@@ -1346,14 +1346,6 @@ _TYPE_ICONS = {"breaking": "🚨", "urgent": "🚨", "rumor": "👀", "delay": "
                "manga": "📖", "award": "🏆", "cast": "🎙️", "episode": "📺"}
 
 
-def _hashtags(item: dict) -> str:
-    tags = ["#أنمي", "#أخبار_الأنمي"]
-    anime = re.sub(r"[^A-Za-z0-9]+", "", item.get("anime_name", "") or "")
-    if len(anime) >= 3:
-        tags.append(f"#{anime}")
-    tags.append("#AniScoop")
-    return " ".join(tags[:4])
-
 
 def build_captions(item: dict) -> tuple[str, str]:
     """(telegram_html, plain) captions."""
@@ -1363,7 +1355,8 @@ def build_captions(item: dict) -> tuple[str, str]:
         icon = "🚨"
     elif "إشاعة" in str(item.get("status", "")):
         icon = "👀"
-    body = (item.get("post_body") or "").strip()
+    body = re.sub(r"#[^\s#]+", "", item.get("post_body") or "")
+    body = re.sub(r"[ \t]{2,}", " ", body).strip()
     source_line = f"المصدر: {item['source']}" if item.get("source") else ""
     plain_parts = [f"{icon} {title}", body]
     if source_line:
@@ -1377,12 +1370,10 @@ def build_captions(item: dict) -> tuple[str, str]:
         "📺 البوسترات بجودة كاملة وتنبيهات الحلقات في Telegram — الرابط في البايو",
     ]
     plain_parts.append(ctas[sum(title.encode()) % len(ctas)])
-    plain_parts.append(_hashtags(item))
     plain = "\n\n".join(p for p in plain_parts if p)[:2200]
     html_parts = [f"{icon} <b>{html.escape(title)}</b>", html.escape(body)]
     if source_line:
         html_parts.append(html.escape(source_line))
-    html_parts.append(html.escape(_hashtags(item)))
     return "\n\n".join(p for p in html_parts if p), plain
 
 

@@ -97,8 +97,6 @@ DEFAULT_SOURCES = [
     {"name": "Aniplex USA", "channel_id": "UCDb0peSmF5rLX7BvuTcJfCw"},
 ]
 
-HASHTAGS = "#أنمي #تريلر #AniScoop #AnimeTrailer"
-
 SUB_STYLE = (
     "FontName=Noto Sans Arabic,FontSize=19,Bold=1,PrimaryColour=&H00FFFFFF,"
     "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,"
@@ -414,7 +412,7 @@ Return ONLY a valid JSON object with this exact schema:
   "hype_score": 1 to 10 integer,
   "title_ar": "Catchy, concise Arabic title WITHOUT brackets or kind labels. Keep the anime's official English/romaji name in Latin letters.",
   "hook_ar": "Very short Arabic hook for the first seconds of an Instagram Reel, 3 to 7 words, punchy and honest (no clickbait, no spoilers), e.g. 'رسميًا… التريلر وصل!' or 'عودة منتظرة أخيرًا'.",
-  "post_text": "Crisp Arabic post (40 to 80 words): 1 short hook sentence, then 2 to 4 bullet points with '• ' for confirmed facts ONLY (release date, studio, platform, cast, theme song), separated by blank lines (\\n\\n), ending with 1 short Arabic engagement question. No URLs."
+  "post_text": "Crisp Arabic post (40 to 80 words): 1 short hook sentence, then 2 to 4 bullet points with '• ' for confirmed facts ONLY (release date, studio, platform, cast, theme song), separated by blank lines (\\n\\n), ending with 1 short Arabic engagement question. No URLs, no hashtags."
 }}
 
 STRICT RULES:
@@ -649,7 +647,7 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
                   stroke_width=2, stroke_fill=(0, 0, 0, 180))
         y += int(size * 1.35)
 
-    # Bottom band: Telegram CTA pill, then logo chip + tagline.
+    # Bottom band: Telegram CTA pill, then transparent logo + tagline.
     cta_font = font(40, "Bold")
     cta_text = "التريلر الكامل مترجم في Telegram"
     cw = int(draw.textlength(cta_text, font=cta_font,
@@ -661,7 +659,7 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
               fill=(255, 255, 255, 255), anchor="mm",
               direction="rtl", language="ar")
 
-    # Bottom band: logo chip + tagline.
+    # Bottom band: transparent logo + tagline.
     logo_path = os.path.join(base, "assets", "pictures", "aniscoop_noB.png")
     chip_h, chip_y = 104, 1920 - 104 - 150
     try:
@@ -669,15 +667,14 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar=""):
         bbox = logo.getchannel("A").getbbox()
         if bbox:
             logo = logo.crop(bbox)
-        inner_h = chip_h - 20
+        inner_h = chip_h
         inner_w = int(inner_h * logo.width / logo.height)
-        chip_w = inner_w + 48
-        draw.rounded_rectangle([(1080 - chip_w) // 2, chip_y,
-                                (1080 + chip_w) // 2, chip_y + chip_h],
-                               radius=chip_h // 2, fill=(255, 255, 255, 238))
-        img.paste(logo.resize((inner_w, inner_h), Image.LANCZOS),
-                  ((1080 - inner_w) // 2, chip_y + 10),
-                  logo.resize((inner_w, inner_h), Image.LANCZOS))
+        resized = logo.resize((inner_w, inner_h), Image.LANCZOS)
+        # Transparent logo as-is, no white capsule; soft shadow only.
+        shadow = Image.new("RGBA", resized.size, (0, 0, 0, 0))
+        shadow.putalpha(resized.getchannel("A").point(lambda a: a * 90 // 255))
+        img.paste(shadow, ((1080 - inner_w) // 2 + 3, chip_y + 4), shadow)
+        img.paste(resized, ((1080 - inner_w) // 2, chip_y), resized)
     except Exception:
         draw.text((540, chip_y + chip_h // 2), "AniScoop", font=font(52),
                   fill=(225, 29, 72, 255), anchor="mm")
@@ -926,25 +923,28 @@ def tg_message_link(message_id):
     return None
 
 
+def _strip_hashtags(text):
+    return re.sub(r"#[^\s#]+", "", text or "").strip()
+
+
 def build_tg_caption(item, used):
     note = sub_note(used)
     clean_title = _clean_title_ar(item.get("title_ar", ""), item.get("kind", ""))
     kind = item.get("kind", "إعلان ترويجي")
     parts = [f"🎬 <b>{html.escape(clean_title)}</b>",
              f"<i>{html.escape(kind)}</i>",
-             html.escape(item["post_body"])]
+             html.escape(_strip_hashtags(item["post_body"]))]
     if item.get("source"):
         parts.append(f"📺 المصدر: {html.escape(item['source'])}")
     if note:
         parts.append(note)
-    parts.append(HASHTAGS)
     return "\n\n".join(parts)
 
 
 def build_ig_reel_caption(item, used, tg_link):
     note = sub_note(used)
     clean_title = _clean_title_ar(item.get("title_ar", ""), item.get("kind", ""))
-    parts = [f"🎬 {clean_title}", item["post_body"]]
+    parts = [f"🎬 {clean_title}", _strip_hashtags(item["post_body"])]
     if note:
         parts.append(note)
     if tg_link:
@@ -952,7 +952,6 @@ def build_ig_reel_caption(item, used, tg_link):
                      f"مع جدول الحلقات والبوسترات:\n{tg_link}")
     else:
         parts.append("📺 التريلر الكامل مترجم في Telegram — الرابط في البايو")
-    parts.append(HASHTAGS)
     return "\n\n".join(parts)[:2200]
 
 
@@ -961,9 +960,8 @@ def build_ig_announce_caption(item, tg_link):
     clean_title = _clean_title_ar(item.get("title_ar", ""), item.get("kind", ""))
     parts = [
         f"🎬 {clean_title}",
-        item["post_body"],
+        _strip_hashtags(item["post_body"]),
         f"📺 الفيديو متوفر الآن على قناتنا في تيليغرام 👇{link_line}",
-        HASHTAGS,
     ]
     return "\n\n".join(parts)[:2200]
 

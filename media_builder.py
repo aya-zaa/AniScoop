@@ -373,25 +373,26 @@ def _logo() -> Image.Image | None:
 
 
 def _paste_logo_chip(canvas: Image.Image, x: int, y: int, height: int = 96) -> int:
+    """Paste the transparent AniScoop logo as-is: no white capsule.
+
+    A soft drop shadow from the logo's own alpha keeps it readable on
+    bright artwork without covering the picture with a white pill.
+    """
     logo = _logo()
     draw = ImageDraw.Draw(canvas, "RGBA")
     if logo is None:
         font = _font(44, "ExtraBold")
-        w = int(draw.textlength("AniScoop", font=font)) + 48
-        draw.rounded_rectangle([x, y, x + w, y + height], radius=height // 2,
-                               fill=(255, 255, 255, 235))
-        draw.text((x + w // 2, y + height // 2), "AniScoop", font=font,
-                  fill=BRAND_PINK, anchor="mm")
-        return w
-    inner_h = height - 20
-    inner_w = int(inner_h * logo.width / logo.height)
-    chip_w = inner_w + 44
-    draw.rounded_rectangle([x, y, x + chip_w, y + height], radius=height // 2,
-                           fill=(255, 255, 255, 238))
-    resized = logo.resize((inner_w, inner_h), Image.LANCZOS)
-    canvas.paste(resized, (x + 22, y + 10), resized)
-    return chip_w
-
+        draw.text((x, y + height // 2), "AniScoop", font=font,
+                  fill=BRAND_PINK, anchor="lm",
+                  stroke_width=2, stroke_fill=(0, 0, 0, 140))
+        return int(draw.textlength("AniScoop", font=font))
+    w = int(height * logo.width / logo.height)
+    resized = logo.resize((w, height), Image.LANCZOS)
+    shadow = Image.new("RGBA", resized.size, (0, 0, 0, 0))
+    shadow.putalpha(resized.getchannel("A").point(lambda a: a * 90 // 255))
+    canvas.paste(shadow, (x + 3, y + 4), shadow)
+    canvas.paste(resized, (x, y), resized)
+    return w
 
 def _draw_badge(draw, right_x, y, text, accent) -> None:
     font = _font(36, "Bold")
@@ -454,28 +455,36 @@ def _render_cover(slide, img, index, total) -> Image.Image:
 
 
 def _render_full(slide, img, index, total) -> Image.Image:
-    """The complete image, as it is, whatever its dimensions.
+    """The complete image, as it is, whatever its dimensions — clean.
 
     The artwork is scaled to the largest size that fits the whole
     1080x1350 slide without cropping: a portrait poster fills the
     slide almost edge to edge, a landscape visual fills the width.
-    The blurred backdrop only shows in whatever space is left over;
-    there is no extra margin, frame or shrink around the picture.
+    Nothing is drawn over the picture itself: no badge, no logo, no
+    counter. When a landscape visual leaves blurred space above and
+    below, the logo/badge/counter sit in that leftover space only.
     """
     accent = _hex_to_rgb(slide["accent"])
     canvas = _designed_background(img, accent)
-    if img is not None:
-        fitted = ImageOps.contain(_enhance(img), (SLIDE_W, SLIDE_H),
-                                  Image.LANCZOS)
-        x = (SLIDE_W - fitted.width) // 2
-        y = (SLIDE_H - fitted.height) // 2
-        canvas.paste(fitted, (x, y))
-    _paste_logo_chip(canvas, 48, 44, height=88)
-    draw = ImageDraw.Draw(canvas, "RGBA")
-    _draw_badge(draw, SLIDE_W - 48, 52, slide["badge"], accent)
-    _draw_counter(draw, index, total)
+    if img is None:
+        _paste_logo_chip(canvas, 48, 44, height=88)
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        _draw_badge(draw, SLIDE_W - 48, 52, slide["badge"], accent)
+        _draw_counter(draw, index, total)
+        return canvas
+    fitted = ImageOps.contain(_enhance(img), (SLIDE_W, SLIDE_H),
+                              Image.LANCZOS)
+    x = (SLIDE_W - fitted.width) // 2
+    y = (SLIDE_H - fitted.height) // 2
+    canvas.paste(fitted, (x, y))
+    # Overlays only where blurred backdrop remains clear of the art.
+    if y >= 150:  # enough headroom above a landscape visual
+        _paste_logo_chip(canvas, 48, 36, height=84)
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        _draw_badge(draw, SLIDE_W - 48, 44, slide["badge"], accent)
+    if SLIDE_H - (y + fitted.height) >= 130:
+        _draw_counter(ImageDraw.Draw(canvas, "RGBA"), index, total)
     return canvas
-
 
 def _render_details(slide, img, index, total) -> Image.Image:
     accent = _hex_to_rgb(slide["accent"])

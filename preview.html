@@ -62,11 +62,9 @@
       .top-bar {
         display: flex; align-items: flex-start; justify-content: space-between;
       }
-      .logo-chip {
-        background: rgba(255,255,255,.95); border-radius: 999px;
-        padding: 10px 24px; height: 96px; display: flex; align-items: center;
-      }
-      .logo-chip img { height: 76px; width: auto; display: block; }
+      .logo-chip { height: 96px; display: flex; align-items: center; }
+      .logo-chip img { height: 96px; width: auto; display: block;
+        filter: drop-shadow(3px 4px 6px rgba(0,0,0,.45)); }
       .badge {
         color: #fff; padding: 16px 32px; border-radius: 999px;
         font-weight: 700; font-size: 36px; margin-top: 12px;
@@ -163,9 +161,6 @@
         </div></div>
         <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
           <div class="full-wrap"><img src="${item.image}" alt=""></div>
-          <div class="cover-overlay" style="background:none;padding:44px 48px">
-            <div class="top-bar">${logo}<div class="badge" style="background:${item.accent}">الصورة كاملة</div></div><div></div>
-          </div><div class="counter">2 / ${total}</div>
         </div></div>
         <div class="slide-wrap"><div class="slide" style="--accent:${item.accent}">
           <div class="details">
