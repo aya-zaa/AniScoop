@@ -899,6 +899,8 @@ it honestly, and write it beautifully.
 Return ONLY a valid JSON object with this exact schema:
 {{
   "should_publish": true or false,
+  "is_duplicate_of_recent": true or false,
+  "duplicate_reason": "short reason if duplicate, else empty",
   "is_urgent": true or false,
   "hype_score": 1 to 10 integer,
   "popularity_score": 1 to 10 integer,
@@ -925,6 +927,13 @@ Scoring honesty:
   plot spoiler in the headline or post text.
 - is_urgent=true ONLY for breaking news fans must know now (surprise season
   or film announcement, major delay, finale/end of a beloved series).
+- Duplicate judgement, like a human editor comparing with the recently
+  published list below (same anime? same event? same season/film? same
+  characters? how recent?): is_duplicate_of_recent=true when this is the
+  same story as a recent post, even from another source or phrasing, or
+  the same poster reveal repeated. It is NOT a duplicate when a season was
+  announced earlier and this reveals its official poster, nor a later
+  trailer, premiere date, delay, or cast news about different characters.
 - Rumours must be labelled status إشاعة / غير رسمي and written cautiously.
 - NEVER invent dates, studios, cast or plot. Omit missing facts silently.
 - Write natural, professional Modern Standard Arabic with energy — like the
@@ -1108,7 +1117,7 @@ def _anime_core_tokens(title: str, anime_name: str = "") -> set[str]:
 
 
 def story_fingerprint(title: str, summary: str = "", anime_name: str = "",
-                      news_type: str = "") -> dict:
+                      news_type: str = "", subjects=None) -> dict:
     # Headline decides event/season/year; summary years are context
     # (previous seasons, manga runs) and differ between sources.
     year_match = re.search(r"\b(20\d{2})\b", title or "")
@@ -1118,6 +1127,7 @@ def story_fingerprint(title: str, summary: str = "", anime_name: str = "",
     year = int(year_match.group(1)) if year_match else None
     return {
         "core": sorted(core),
+        "subjects": sorted({str(x).lower() for x in (subjects or []) if x}),
         "event": event,
         "season": season,
         "year": year,
@@ -1135,13 +1145,29 @@ def _record_fingerprint(record: dict) -> dict:
             record.get("title_en") or record.get("title_ar") or "",
             record.get("post_body") or "",
             record.get("anime_name") or "",
-            record.get("news_type") or "")
+            record.get("news_type") or "",
+            record.get("image_subjects"))
     stored = record.get("story_fingerprint")
     if isinstance(stored, dict) and stored.get("core"):
         return stored
     return story_fingerprint("", record.get("post_body") or "",
                              record.get("anime_name") or "",
                              record.get("news_type") or "")
+
+
+def _record_counts(record: dict) -> bool:
+    """Only stories that actually ran (or are queued) block repeats.
+
+    Skipped, expired or rejected records never published, so another
+    source carrying the same story later must not be blocked by them.
+    """
+    status = str(record.get("status") or "")
+    if status.startswith(("تخطي", "تكرار", "منتهي")):
+        return False
+    if record.get("queue_state") in ("rejected_image", "failed",
+                                     "failed_slides"):
+        return False
+    return True
 
 
 def _record_time(record: dict) -> datetime | None:
@@ -1186,6 +1212,10 @@ def _seasons_compatible(a, b) -> bool:
 def _fingerprints_match(a: dict, b: dict) -> bool:
     if not _events_equivalent(a.get("event"), b.get("event")):
         return False
+    subj_a = set(a.get("subjects") or [])
+    subj_b = set(b.get("subjects") or [])
+    if subj_a and subj_b and not (subj_a & subj_b):
+        return False  # cast news about different characters is new
     if not _seasons_compatible(a.get("season"), b.get("season")):
         return False
     core_a, core_b = set(a.get("core") or []), set(b.get("core") or [])
@@ -1199,16 +1229,18 @@ def _fingerprints_match(a: dict, b: dict) -> bool:
 
 def is_duplicate_story(title: str, records: list[dict], summary: str = "",
                        anime_name: str = "", news_type: str = "",
-                       now: datetime | None = None) -> bool:
+                       now: datetime | None = None, subjects=None) -> bool:
     """True when this story already queued/published inside the window.
 
     Legacy records without timestamps are treated as recent (they come from
     the bounded history tail), so old state still protects against repeats.
     """
     now = now or now_local()
-    fp = story_fingerprint(title, summary, anime_name, news_type)
+    fp = story_fingerprint(title, summary, anime_name, news_type, subjects)
     tokens = _title_tokens(title)
     for record in records:
+        if not _record_counts(record):
+            continue
         when = _record_time(record)
         if when and now - when > timedelta(days=DEDUPE_WINDOW_DAYS):
             continue
@@ -1220,6 +1252,10 @@ def is_duplicate_story(title: str, records: list[dict], summary: str = "",
         if not _seasons_compatible(fp.get("season"),
                                    record_fp.get("season")):
             continue  # e.g. season 4 after season 3 is new news
+        subj_a = set(fp.get("subjects") or [])
+        subj_b = set(record_fp.get("subjects") or [])
+        if subj_a and subj_b and not (subj_a & subj_b):
+            continue  # different characters: new news
         # Fallback: strong headline similarity inside the same window.
         other = _title_tokens(record.get("title_en")
                               or record.get("title_ar") or "")
@@ -1270,6 +1306,7 @@ def image_hashes(source) -> list[str]:
     variants.append(img.crop((0, (h - band_h) // 2, w, (h + band_h) // 2)))
     band_w = min(w, max(1, int(h * 9 / 16)))
     variants.append(img.crop(((w - band_w) // 2, 0, (w + band_w) // 2, h)))
+    variants.append(img.transpose(0))  # mirrored copy of the same poster
     return sorted({_dhash(v) for v in variants})
 
 
@@ -1292,6 +1329,8 @@ def image_already_used(hashes: list[str], records: list[dict],
         return False
     now = now or now_local()
     for record in records:
+        if not _record_counts(record):
+            continue
         when = _record_time(record)
         if when and now - when > timedelta(days=DEDUPE_WINDOW_DAYS):
             continue
@@ -1362,7 +1401,7 @@ def gather_candidates(known_links: set[str]) -> list[dict[str, Any]]:
 def collect_news_to_queue(dry_run: bool = False) -> None:
     history, queue = load_history(), load_queue()
     known_links = {i.get("link") for i in history + queue}
-    known_records = history[-120:] + queue
+    known_records = history[-200:] + queue
     candidates = gather_candidates(known_links)
     logger.info("Candidates gathered: %d", len(candidates))
 
@@ -1408,6 +1447,15 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             logger.warning("Analysis failed for '%s': %s", title, e)
             continue
 
+        if ai.get("is_duplicate_of_recent"):
+            history.append({"link": link, "title_en": title,
+                            "status": "تخطي - خبر مكرر",
+                            "recorded_at": now_local().isoformat()})
+            known_links.add(link)
+            save_history(history)
+            logger.info("AI duplicate verdict (%s): %s",
+                        ai.get("duplicate_reason", ""), title)
+            continue
         if not ai.get("should_publish", False):
             history.append({"link": link, "title_en": title, "status": "تخطي"})
             known_links.add(link)
@@ -1424,7 +1472,8 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
         # the same announcement phrased differently by another source.
         if is_duplicate_story(title, known_records, content,
                               ai.get("anime_name", ""),
-                              ai.get("news_type", "")):
+                              ai.get("news_type", ""),
+                              subjects=ai.get("image_subjects")):
             history.append({"link": link, "title_en": title,
                             "anime_name": ai.get("anime_name", ""),
             "story_fingerprint": story_fingerprint(
@@ -1466,15 +1515,22 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
         # (still >= 2 slides) rather than an unrelated picture.
         img_hashes = image_hashes(image_url) if image_url else []
         if image_already_used(img_hashes, known_records):
-            # Same poster already ran in a recent post: duplicate,
-            # whatever this source's wording or event phrasing.
-            history.append({"link": link, "title_en": title,
-                            "status": "تكرار - نفس الصورة",
-                            "recorded_at": now_local().isoformat()})
-            known_links.add(link)
-            save_history(history)
-            logger.info("Skipped duplicate image: %s", title)
-            continue
+            event = story_fingerprint(
+                title, content, ai.get("anime_name", ""),
+                ai.get("news_type", ""))["event"]
+            if event == "poster":
+                # Same poster reveal again: the post itself is the dup.
+                history.append({"link": link, "title_en": title,
+                                "status": "تكرار - نفس الصورة",
+                                "recorded_at": now_local().isoformat()})
+                known_links.add(link)
+                save_history(history)
+                logger.info("Skipped duplicate poster: %s", title)
+                continue
+            # New story, recycled picture: keep the news, drop the
+            # image (designed cover) instead of repeating the poster.
+            logger.info("Duplicate image dropped, story kept: %s", title)
+            image_url, image_width, img_hashes = None, 0, []
 
         tier = "regular" if (final_score >= MIN_FINAL_SCORE or is_urgent) else "reserve"
         queue.append({
@@ -1485,7 +1541,8 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             "anime_name": ai.get("anime_name", ""),
             "story_fingerprint": story_fingerprint(
                 title, content, ai.get("anime_name", ""),
-                ai.get("news_type", "")),
+                ai.get("news_type", ""), ai.get("image_subjects")),
+            "image_subjects": ai.get("image_subjects") or [],
             "post_body": ai.get("post_text", ""),
             "details": ai.get("details") or [],
             "source": cand["source"],
@@ -1968,6 +2025,7 @@ def _finalize_item(queue, history, item, ig_published, published_at,
         "title_ar": item.get("title_ar"), "status": item.get("status"),
         "news_type": item.get("news_type"),
         "anime_name": item.get("anime_name", ""),
+        "image_subjects": item.get("image_subjects") or [],
         "story_fingerprint": item.get("story_fingerprint") or
         story_fingerprint(item.get("title_en", ""), item.get("post_body", ""),
                           item.get("anime_name", ""),
@@ -2150,7 +2208,8 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
         return False
     if item.get("image_url"):
         safe, _quota = check_image_safety(item["image_url"])
-        if not safe:
+        if not safe or image_already_used(
+                image_hashes(item["image_url"]), history):
             item["image_url"] = None  # designed no-image carousel instead
     try:
         slide_paths, _mode = await asyncio.to_thread(
@@ -2251,18 +2310,44 @@ async def process_queue():
     if item.get("image_url") and not item.get("image_hashes"):
         item["image_hashes"] = image_hashes(item["image_url"])
         save_queue(queue)
-    if image_already_used(item.get("image_hashes") or [], history):
-        # Same poster already published recently: never run it twice.
+    if is_duplicate_story(item.get("title_en", ""), history,
+                          item.get("post_body", ""),
+                          item.get("anime_name", ""),
+                          item.get("news_type", ""),
+                          subjects=item.get("image_subjects")):
         queue.remove(item)
         history.append({"link": item.get("link"),
                         "title_en": item.get("title_en"),
-                        "status": "تكرار - نفس الصورة",
+                        "status": "تخطي - خبر مكرر",
                         "recorded_at": now_local().isoformat()})
         save_queue(queue)
         save_history(history)
-        logger.info("Blocked duplicate image at publish: %s",
+        logger.info("Blocked duplicate story at publish: %s",
                     item.get("title_en"))
         return
+    if image_already_used(item.get("image_hashes") or [], history):
+        event = (item.get("story_fingerprint") or {}).get("event") or \
+            story_fingerprint(item.get("title_en", ""),
+                              item.get("post_body", ""),
+                              item.get("anime_name", ""),
+                              item.get("news_type", ""))["event"]
+        if event == "poster":
+            # Same poster already published recently: never twice.
+            queue.remove(item)
+            history.append({"link": item.get("link"),
+                            "title_en": item.get("title_en"),
+                            "status": "تكرار - نفس الصورة",
+                            "recorded_at": now_local().isoformat()})
+            save_queue(queue)
+            save_history(history)
+            logger.info("Blocked duplicate poster at publish: %s",
+                        item.get("title_en"))
+            return
+        item["image_url"], item["image_hashes"] = None, []
+        item["image_verified"] = False
+        save_queue(queue)
+        logger.info("Duplicate image dropped at publish: %s",
+                    item.get("title_en"))
 
     if item.get("image_url") and not item.get("image_verified"):
         safe, quota_err = check_image_safety(
