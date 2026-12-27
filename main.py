@@ -973,7 +973,7 @@ _EVENT_STOP = {
     "confirmed", "confirm", "coming", "premieres", "premiere", "release",
     "date", "delayed", "delay", "cast", "joins", "film", "movie",
     "الموسم", "موسم", "رسميا", "رسميًا", "إعلان", "تأكيد", "عودة",
-    "تريلر", "بوستر", "فيلم", "تأجيل",
+    "تريلر", "بوستر", "فيلم", "تأجيل", "final", "النهائي", "النهائية",
 }
 
 
@@ -998,36 +998,78 @@ def _season_number(text: str) -> int | None:
     return None
 
 
-def _event_type(text: str, news_type: str = "") -> str:
-    """Stable event kind, independent of source phrasing."""
+def _is_final_season(text: str) -> bool:
+    return bool(re.search(r"final season|الموسم النهائي|الموسم الأخير",
+                          (text or "").lower()))
+
+
+def _event_from_text(text: str) -> str | None:
+    """Event kind from one text, or None when it says nothing decisive.
+
+    Order matters: a headline like "Final Season Announced With Teaser
+    Visual, Voice Actor and Design" is a season announcement, not a
+    trailer or cast story, and "Announced after season 2's finale" in a
+    summary must never turn it into a finale story.
+    """
     t = f" {(text or '').lower()} "
-    hint = (news_type or "").lower()
+    if re.search(r"delay|postpon|تأجيل|تأجل", t):
+        return "delay"
     season = _season_number(t)
     announces = bool(re.search(
         r"announc|confirm|gets?\b|returns?\b|returning|sequel|"
-        r"إعلان|تأكيد|عودة|الموسم", t))
-    if re.search(r"delay|postpon|تأجيل|تأجل", t) or hint == "delay":
-        return "delay"
+        r"إعلان|يعلن|تأكيد|عودة", t))
+    if (_is_final_season(t) or season is not None) and announces:
+        return "season_announcement"
+    if re.search(r"premiere date|release date|debut date|"
+                 r"موعد العرض|تاريخ الإصدار", t):
+        return "premiere_date"
+    if re.search(r"trailer|teaser trailer|promo(?:tional)? video|\bpv\b|"
+                 r"تريلر|إعلان تشويقي", t):
+        return "trailer"
+    if _is_final_season(t) or season is not None:
+        return "season_announcement"
     if re.search(r"finale|final episode|ends?\b|ending|النهاية|الأخيرة", t):
         return "finale"
-    if season is not None and announces:
-        return "season_announcement"
-    if re.search(r"\bfilm\b|\bmovie\b|فيلم", t) or hint == "movie":
+    if re.search(r"\bfilm\b|\bmovie\b|فيلم", t):
         return "movie"
-    if re.search(r"trailer|teaser|\bpv\b|تريلر|إعلان تشويقي", t) \
-            or hint == "trailer":
-        return "trailer"
-    if season is not None:
-        return "season_announcement"
-    if re.search(r"visual|poster|بوستر|ملصق", t) or hint == "poster":
+    if re.search(r"visual|poster|بوستر|ملصق", t):
         return "poster"
-    if re.search(r"cast|voice actor|joins|طاقم|مؤدي", t) or hint == "cast":
+    if re.search(r"cast|voice actor|joins|طاقم|مؤدي", t):
         return "cast"
-    if re.search(r"premiere|release date|موعد العرض|تاريخ الإصدار", t):
+    if re.search(r"premiere|premieres|debut", t):
         return "premiere_date"
-    if hint in ("season",):
+    return None
+
+
+def _event_type(text: str, news_type: str = "", title: str = "") -> str:
+    """Stable event kind, independent of source phrasing.
+
+    The headline decides; the summary is context only (it routinely
+    mentions the previous season's finale, old trailers, cast, ...).
+    """
+    hint = (news_type or "").lower()
+    event = _event_from_text(title) or _event_from_text(text)
+    if event:
+        return event
+    if hint == "season":
         return "season_announcement"
     return hint or "announcement"
+
+
+def _season_key(title: str, summary: str = ""):
+    """Which season the story is about: a number, "final", or None.
+
+    Headline first, and "final season" anywhere beats a season number
+    mentioned as context (e.g. "announced after season 2's finale").
+    """
+    if _is_final_season(title):
+        return "final"
+    number = _season_number(title)
+    if number is not None:
+        return number
+    if _is_final_season(summary):
+        return "final"
+    return _season_number(summary)
 
 
 def _anime_core_tokens(title: str, anime_name: str = "") -> set[str]:
@@ -1052,11 +1094,12 @@ def _anime_core_tokens(title: str, anime_name: str = "") -> set[str]:
 
 def story_fingerprint(title: str, summary: str = "", anime_name: str = "",
                       news_type: str = "") -> dict:
-    text = f"{title} {summary}"
-    year_match = re.search(r"\b(20\d{2})\b", text)
+    # Headline decides event/season/year; summary years are context
+    # (previous seasons, manga runs) and differ between sources.
+    year_match = re.search(r"\b(20\d{2})\b", title or "")
     core = _anime_core_tokens(title, anime_name)
-    event = _event_type(text, news_type)
-    season = _season_number(text)
+    event = _event_type(summary, news_type, title)
+    season = _season_key(title, summary)
     year = int(year_match.group(1)) if year_match else None
     return {
         "core": sorted(core),
@@ -1069,14 +1112,21 @@ def story_fingerprint(title: str, summary: str = "", anime_name: str = "",
 
 
 def _record_fingerprint(record: dict) -> dict:
+    # Recompute from the stored headline so records written by older
+    # fingerprint logic (e.g. a final-season story filed as "finale")
+    # still match the same story arriving from another source.
+    if record.get("title_en") or record.get("title_ar"):
+        return story_fingerprint(
+            record.get("title_en") or record.get("title_ar") or "",
+            record.get("post_body") or "",
+            record.get("anime_name") or "",
+            record.get("news_type") or "")
     stored = record.get("story_fingerprint")
     if isinstance(stored, dict) and stored.get("core"):
         return stored
-    return story_fingerprint(
-        record.get("title_en") or record.get("title_ar") or "",
-        record.get("post_body") or "",
-        record.get("anime_name") or "",
-        record.get("news_type") or "")
+    return story_fingerprint("", record.get("post_body") or "",
+                             record.get("anime_name") or "",
+                             record.get("news_type") or "")
 
 
 def _record_time(record: dict) -> datetime | None:
@@ -1092,18 +1142,40 @@ def _record_time(record: dict) -> datetime | None:
     return None
 
 
+# One announcement, many phrasings: a season announcement, its poster /
+# key-visual reveal and a generic announcement of the same season are the
+# same story. A later trailer, premiere date or delay is new news and
+# keeps its own event kind above.
+_ANNOUNCEMENT_FAMILY = {"season_announcement", "poster", "announcement"}
+
+
+def _events_equivalent(a: str, b: str) -> bool:
+    return a == b or (a in _ANNOUNCEMENT_FAMILY
+                      and b in _ANNOUNCEMENT_FAMILY)
+
+
+def _seasons_compatible(a, b) -> bool:
+    """Same season, one side unknown, or "final" vs its number.
+
+    Sources phrase the same season as "Final Season" or "Season 3";
+    two different numbers are genuinely different seasons.
+    """
+    if a is None or b is None or a == b:
+        return True
+    return "final" in (a, b)
+
+
 def _fingerprints_match(a: dict, b: dict) -> bool:
-    if a.get("event") != b.get("event"):
+    if not _events_equivalent(a.get("event"), b.get("event")):
         return False
-    for field in ("season", "year"):
-        if a.get(field) and b.get(field) and a[field] != b[field]:
-            return False
+    if not _seasons_compatible(a.get("season"), b.get("season")):
+        return False
     core_a, core_b = set(a.get("core") or []), set(b.get("core") or [])
     if not core_a or not core_b:
         return False
     overlap = len(core_a & core_b)
     containment = overlap / min(len(core_a), len(core_b))
-    # Same anime + same event (+season/year when known): phrasing-proof.
+    # Same anime + same event core: phrasing-proof.
     return overlap >= 2 and containment >= 0.8
 
 
@@ -1125,10 +1197,10 @@ def is_duplicate_story(title: str, records: list[dict], summary: str = "",
         record_fp = _record_fingerprint(record)
         if _fingerprints_match(fp, record_fp):
             return True
-        if fp.get("event") != record_fp.get("event"):
+        if not _events_equivalent(fp.get("event"), record_fp.get("event")):
             continue  # different event about same anime is new news
-        if any(fp.get(f) and record_fp.get(f) and fp[f] != record_fp[f]
-               for f in ("season", "year")):
+        if not _seasons_compatible(fp.get("season"),
+                                   record_fp.get("season")):
             continue  # e.g. season 4 after season 3 is new news
         # Fallback: strong headline similarity inside the same window.
         other = _title_tokens(record.get("title_en")
