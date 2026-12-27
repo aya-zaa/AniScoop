@@ -210,13 +210,62 @@ def extract_json(raw, opener="{"):
     return json.loads(raw[start:end])
 
 
+
+# Fixed Arabic terminology for anime news. Literal machine translation turns
+# "trailer" into «مقطورة» (a towed trailer) — never acceptable in a post.
+ARABIC_TERMS_GLOSSARY = """Arabic terminology (mandatory, never translate literally):
+- trailer = إعلان ترويجي (or تريلر). NEVER مقطورة.
+- teaser = إعلان تشويقي. PV / promotional video = فيديو ترويجي.
+- key visual = صورة رئيسية (كي فيجوال). poster = بوستر.
+- season = موسم. cour = كور (جزء من الموسم). split cour = موسم من جزأين.
+- cast / voice cast = طاقم الأداء الصوتي. voice actor = مؤدي صوت.
+- staff = طاقم العمل. director = مخرج. studio = استوديو.
+- premiere = العرض الأول. air date = موعد العرض (never تاريخ الهواء).
+- sequel = تكملة. prequel = عمل سابق. remake = إعادة إنتاج.
+- spin-off = عمل فرعي. adaptation = اقتباس. original anime = أنمي أصلي.
+- opening theme = أغنية الافتتاحية. ending theme = أغنية الختامية.
+- simulcast = بث متزامن. streaming = بث عبر المنصات. dub = دبلجة.
+- arc = أرك. filler = حلقات فلر. finale = الحلقة الأخيرة.
+- light novel = رواية خفيفة. figure = مجسم. merchandise = منتجات.
+- Keep anime, character and studio names in Latin letters."""
+
+_TERM_FIXES = [
+    # trailer mistranslated as a towed vehicle, with prefixes/suffixes
+    (r"المقطورات", "الإعلانات الترويجية"),
+    (r"المقطورة", "الإعلان الترويجي"),
+    (r"مقطورات", "إعلانات ترويجية"),
+    (r"مقطورة", "إعلان ترويجي"),
+    (r"إعلان الإعلان الترويجي", "الإعلان الترويجي"),
+    (r"(الإعلان الترويجي) الجديدة", r"\1 الجديد"),
+    (r"(إعلان ترويجي) جديدة", r"\1 جديد"),
+    (r"(الإعلان الترويجي الجديد) أُطلقت", r"\1 أُطلق"),
+    (r"شريط(?:ًا|ا)? دعائي(?:ًا|ا)?", "إعلان ترويجي"),
+    (r"عرض(?:ًا|ا)? دعائي(?:ًا|ا)?", "إعلان ترويجي"),
+    (r"طاقم الصوت", "طاقم الأداء الصوتي"),
+    (r"تاريخ الهواء", "موعد العرض"),
+    (r"موضوع الافتتاح", "أغنية الافتتاحية"),
+    (r"موضوع النهاية", "أغنية الختامية"),
+    (r"المرئي الرئيسي", "الصورة الرئيسية"),
+    (r"التصور الرئيسي", "الصورة الرئيسية"),
+]
+
+
+def fix_arabic_terms(text):
+    """Last line of defence: correct literal mistranslations before
+    anything reaches Telegram/Instagram, even if the model wrote them."""
+    out = text or ""
+    for pattern, repl in _TERM_FIXES:
+        out = re.sub(pattern, repl, out)
+    return out
+
+
 def _clean_title_ar(title_ar, kind):
     t = (title_ar or "").strip()
     k = (kind or "").strip()
     t = re.sub(r"^\s*\[[^\]]+\]\s*", "", t).strip()
     if k:
         t = re.sub(r"\s*[-–—|:]\s*" + re.escape(k) + r"\s*$", "", t).strip()
-    return t or (title_ar or "").strip()
+    return fix_arabic_terms(t or (title_ar or "").strip())
 
 
 def _escape_drawtext(text):
@@ -421,6 +470,7 @@ STRICT RULES:
 3. hype_score (integer 1 to 10): 9-10 = massive global franchise/sequel/film; 6-8 = popular seasonal anime or well-known studio; 4-5 = mid/standard anime; 1-3 = very obscure/minor project. popularity_score mirrors how many Arabic fans know and love this title. A trailer for a beloved franchise always outranks an obscure one.
 4. Only state facts present in the title/description below. NEVER invent dates, studios, cast, or plot. Omit missing details silently.
 5. Write "title_ar" and "post_text" in Arabic.
+{ARABIC_TERMS_GLOSSARY}
 
 Recently published trailers:
 {recent}
@@ -924,7 +974,7 @@ def tg_message_link(message_id):
 
 
 def _strip_hashtags(text):
-    return re.sub(r"#[^\s#]+", "", text or "").strip()
+    return fix_arabic_terms(re.sub(r"#[^\s#]+", "", text or "")).strip()
 
 
 def build_tg_caption(item, used):

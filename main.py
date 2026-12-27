@@ -145,6 +145,55 @@ def now_local() -> datetime:
     return datetime.now(TIMEZONE)
 
 
+
+# Fixed Arabic terminology for anime news. Literal machine translation turns
+# "trailer" into «مقطورة» (a towed trailer) — never acceptable in a post.
+ARABIC_TERMS_GLOSSARY = """Arabic terminology (mandatory, never translate literally):
+- trailer = إعلان ترويجي (or تريلر). NEVER مقطورة.
+- teaser = إعلان تشويقي. PV / promotional video = فيديو ترويجي.
+- key visual = صورة رئيسية (كي فيجوال). poster = بوستر.
+- season = موسم. cour = كور (جزء من الموسم). split cour = موسم من جزأين.
+- cast / voice cast = طاقم الأداء الصوتي. voice actor = مؤدي صوت.
+- staff = طاقم العمل. director = مخرج. studio = استوديو.
+- premiere = العرض الأول. air date = موعد العرض (never تاريخ الهواء).
+- sequel = تكملة. prequel = عمل سابق. remake = إعادة إنتاج.
+- spin-off = عمل فرعي. adaptation = اقتباس. original anime = أنمي أصلي.
+- opening theme = أغنية الافتتاحية. ending theme = أغنية الختامية.
+- simulcast = بث متزامن. streaming = بث عبر المنصات. dub = دبلجة.
+- arc = أرك. filler = حلقات فلر. finale = الحلقة الأخيرة.
+- light novel = رواية خفيفة. figure = مجسم. merchandise = منتجات.
+- Keep anime, character and studio names in Latin letters."""
+
+_TERM_FIXES = [
+    # trailer mistranslated as a towed vehicle, with prefixes/suffixes
+    (r"المقطورات", "الإعلانات الترويجية"),
+    (r"المقطورة", "الإعلان الترويجي"),
+    (r"مقطورات", "إعلانات ترويجية"),
+    (r"مقطورة", "إعلان ترويجي"),
+    (r"إعلان الإعلان الترويجي", "الإعلان الترويجي"),
+    (r"(الإعلان الترويجي) الجديدة", r"\1 الجديد"),
+    (r"(إعلان ترويجي) جديدة", r"\1 جديد"),
+    (r"(الإعلان الترويجي الجديد) أُطلقت", r"\1 أُطلق"),
+    (r"شريط(?:ًا|ا)? دعائي(?:ًا|ا)?", "إعلان ترويجي"),
+    (r"عرض(?:ًا|ا)? دعائي(?:ًا|ا)?", "إعلان ترويجي"),
+    (r"طاقم الصوت", "طاقم الأداء الصوتي"),
+    (r"تاريخ الهواء", "موعد العرض"),
+    (r"موضوع الافتتاح", "أغنية الافتتاحية"),
+    (r"موضوع النهاية", "أغنية الختامية"),
+    (r"المرئي الرئيسي", "الصورة الرئيسية"),
+    (r"التصور الرئيسي", "الصورة الرئيسية"),
+]
+
+
+def fix_arabic_terms(text):
+    """Last line of defence: correct literal mistranslations before
+    anything reaches Telegram/Instagram, even if the model wrote them."""
+    out = text or ""
+    for pattern, repl in _TERM_FIXES:
+        out = re.sub(pattern, repl, out)
+    return out
+
+
 def _clean_title_no_brackets(title: str) -> str:
     cleaned = re.sub(r"^\s*\[[^\]]+\]\s*", "", (title or "").strip()).strip()
     return cleaned or (title or "").strip()
@@ -938,6 +987,7 @@ Scoring honesty:
 - NEVER invent dates, studios, cast or plot. Omit missing facts silently.
 - Write natural, professional Modern Standard Arabic with energy — like the
   best Arabic anime pages. No clickbait that the article does not support.
+{ARABIC_TERMS_GLOSSARY}
 
 Source: {source_name}
 Currently trending on AniList/MyAnimeList: {"yes" if trending else "no"}
@@ -953,7 +1003,12 @@ Content: {summary}
         openrouter_models=OPENROUTER_TEXT_MODELS, max_tokens=2000,
         role_label="text")
     data = _extract_json_object(raw)
-    data["title_ar"] = _clean_title_no_brackets(data.get("title_ar", title))
+    data["title_ar"] = fix_arabic_terms(
+        _clean_title_no_brackets(data.get("title_ar", title)))
+    if data.get("post_text"):
+        data["post_text"] = fix_arabic_terms(data["post_text"])
+    if data.get("details"):
+        data["details"] = [fix_arabic_terms(d) for d in data["details"]]
     return data
 
 
@@ -1574,13 +1629,14 @@ _TYPE_ICONS = {"breaking": "🚨", "urgent": "🚨", "rumor": "👀", "delay": "
 
 def build_captions(item: dict) -> tuple[str, str]:
     """(telegram_html, plain) captions."""
-    title = _clean_title_no_brackets(item.get("title_ar") or item.get("title_en", ""))
+    title = fix_arabic_terms(
+        _clean_title_no_brackets(item.get("title_ar") or item.get("title_en", "")))
     icon = _TYPE_ICONS.get(item.get("news_type", ""), "🔥")
     if item.get("is_urgent"):
         icon = "🚨"
     elif "إشاعة" in str(item.get("status", "")):
         icon = "👀"
-    body = re.sub(r"#[^\s#]+", "", item.get("post_body") or "")
+    body = fix_arabic_terms(re.sub(r"#[^\s#]+", "", item.get("post_body") or ""))
     body = re.sub(r"[ \t]{2,}", " ", body).strip()
     source_line = f"المصدر: {item['source']}" if item.get("source") else ""
     plain_parts = [f"{icon} {title}", body]
@@ -1606,7 +1662,8 @@ def _build_news_payload_for_slides(item: dict) -> dict:
     meta_bits = [b for b in (item.get("status", ""), item.get("source", "")) if b]
     return {
         "type": "breaking" if item.get("is_urgent") else item.get("news_type", "announcement"),
-        "title": _clean_title_no_brackets(item.get("title_ar") or item.get("title_en") or "خبر أنمي"),
+        "title": fix_arabic_terms(_clean_title_no_brackets(
+            item.get("title_ar") or item.get("title_en") or "خبر أنمي")),
         "meta": " • ".join(meta_bits),
         "image": item.get("image_url"),
         "details": item.get("details") or [],
