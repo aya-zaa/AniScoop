@@ -79,7 +79,7 @@ RESERVE_AFTER_HOURS = float(os.getenv("NEWS_RESERVE_AFTER_HOURS", "6"))
 MAX_RETRIES = 3
 MIN_FINAL_SCORE = float(os.getenv("NEWS_MIN_FINAL_SCORE", "10.5"))
 RESERVE_FINAL_SCORE = float(os.getenv("NEWS_RESERVE_FINAL_SCORE", "8.0"))
-MAX_AI_ANALYSES_PER_RUN = int(os.getenv("NEWS_MAX_AI_PER_RUN", "12"))
+MAX_AI_ANALYSES_PER_RUN = int(os.getenv("NEWS_MAX_AI_PER_RUN", "6"))
 QUEUE_MAX = 30
 
 client = Groq(api_key=GROQ_API_KEY, timeout=60, max_retries=0) if GROQ_API_KEY else None
@@ -94,8 +94,7 @@ TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 OPENROUTER_TEXT_MODELS = [
     m.strip() for m in os.getenv(
         "OPENROUTER_TEXT_MODELS",
-        "openrouter/free,meta-llama/llama-3.3-70b-instruct:free,"
-        "qwen/qwen3-next-80b-a3b-instruct:free").split(",") if m.strip()
+        "openrouter/free").split(",") if m.strip()
 ]
 VISION_MODEL = os.getenv("VISION_MODEL", "qwen/qwen3.8-27b")
 OPENROUTER_VISION_MODELS = [
@@ -357,6 +356,8 @@ def _matches_trending(title_en: str, trending: set[str]) -> bool:
 # Images: largest safe candidate wins
 # --------------------------------------------------------------------------- #
 def extract_image_candidates(entry) -> list[str]:
+    if isinstance(entry, dict) and entry.get("_images"):
+        return list(entry["_images"])
     candidates: list[str] = []
 
     def add(url):
@@ -819,8 +820,11 @@ def _image_completeness(img) -> float:
     return area * portrait_bonus
 
 
+_VISION_CHECKS_LEFT = [10]
+
+
 def _first_safe(candidates, anime_name="", subject="",
-                require_poster=False):
+                require_poster=False, exclude_hashes=None):
     """First family-safe relevant candidate, most complete first.
 
     Stage order is meaning (character before poster, exact entry
@@ -833,6 +837,9 @@ def _first_safe(candidates, anime_name="", subject="",
     """
     ranked = []
     for position, url in enumerate(candidates[:6]):
+        if exclude_hashes and image_already_used(
+                image_hashes(url), [{"image_hashes": exclude_hashes}]):
+            continue
         img = load_image(url)  # tries upgraded full-size variant first
         if img:
             ranked.append((-_image_completeness(img), position, url,
@@ -847,7 +854,13 @@ def _first_safe(candidates, anime_name="", subject="",
         # was rejected but the original accepted, the slide builder
         # must not silently re-upgrade back to the rejected image.
         accepted = None
-        for variant in dict.fromkeys([upgrade_image_url(url), url]):
+        # One vision call per candidate, on the exact variant that
+        # will be published. Checking the upgraded variant and then
+        # the original doubled quota use and caused 429 storms.
+        for variant in dict.fromkeys([upgrade_image_url(url)]):
+            if _VISION_CHECKS_LEFT[0] <= 0:
+                return fallback if fallback else (None, 0)
+            _VISION_CHECKS_LEFT[0] -= 1
             safe, quota = check_image_safety(variant, anime_name,
                                              subject, require_poster)
             if safe:
@@ -866,7 +879,8 @@ def _first_safe(candidates, anime_name="", subject="",
 
 def get_best_safe_image(entry, title_en, anime_name: str = "",
                         source_name: str = "", news_type: str = "",
-                        subjects=None, event_query: str = ""
+                        subjects=None, event_query: str = "",
+                        exclude_hashes=None
                         ) -> tuple[str | None, int]:
     """Picture of this story itself; returns (url, width).
 
@@ -960,7 +974,8 @@ def get_best_safe_image(entry, title_en, anime_name: str = "",
         if not candidates:
             continue
         url, width = _first_safe(candidates, anime, subject,
-                                 require_poster=need_poster)
+                                 require_poster=need_poster,
+                                 exclude_hashes=exclude_hashes)
         if url:
             logger.info("Image for '%s': %s (%s, %dpx).",
                         title_en, label, anime, width)
@@ -1673,10 +1688,17 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
                 save_history(history)
                 logger.info("Skipped duplicate poster: %s", title)
                 continue
-            # New story, recycled picture: keep the news, drop the
-            # image (designed cover) instead of repeating the poster.
-            logger.info("Duplicate image dropped, story kept: %s", title)
-            image_url, image_width, img_hashes = None, 0, []
+            # New story, recycled picture: find a different relevant
+            # picture instead of publishing text-only slides.
+            logger.info("Duplicate image; searching alternate: %s", title)
+            used = [h for rec in known_records
+                    for h in (rec.get("image_hashes") or [])]
+            image_url, image_width = get_best_safe_image(
+                cand["entry"], title, ai.get("anime_name", ""),
+                cand["source"], ai.get("news_type", ""),
+                ai.get("image_subjects"), ai.get("image_event_query", ""),
+                exclude_hashes=used + img_hashes)
+            img_hashes = image_hashes(image_url) if image_url else []
 
         tier = "regular" if (final_score >= MIN_FINAL_SCORE or is_urgent) else "reserve"
         queue.append({
@@ -1693,6 +1715,8 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             "details": ai.get("details") or [],
             "source": cand["source"],
             "image_url": image_url, "image_width": image_width,
+            "image_event_query": ai.get("image_event_query", ""),
+            "entry_images": extract_image_candidates(cand["entry"]),
             "image_hashes": img_hashes,
             "image_verified": bool(image_url),
             "is_urgent": is_urgent, "hype_score": hype,
@@ -2536,12 +2560,38 @@ async def process_queue():
                 logger.info("Blocked duplicate poster at publish: %s",
                             item.get("title_en"))
                 continue
-            item["image_url"], item["image_hashes"] = None, []
-            item["image_verified"] = False
+            used = [h for rec in history
+                    for h in (rec.get("image_hashes") or [])]
+            alt_url, alt_w = get_best_safe_image(
+                {"_images": item.get("entry_images") or []},
+                item.get("title_en", ""), item.get("anime_name", ""),
+                item.get("source", ""), item.get("news_type", ""),
+                item.get("image_subjects"),
+                item.get("image_event_query", ""),
+                exclude_hashes=used + (item.get("image_hashes") or []))
+            item["image_url"] = alt_url
+            item["image_width"] = alt_w
+            item["image_hashes"] = image_hashes(alt_url) if alt_url else []
+            item["image_verified"] = bool(alt_url)
             save_queue(queue)
-            logger.info("Duplicate image dropped at publish: %s",
+            logger.info("Duplicate image replaced at publish: %s",
                         item.get("title_en"))
 
+        if not item.get("image_url"):
+            used = [h for rec in history
+                    for h in (rec.get("image_hashes") or [])]
+            alt_url, alt_w = get_best_safe_image(
+                {"_images": item.get("entry_images") or []},
+                item.get("title_en", ""), item.get("anime_name", ""),
+                item.get("source", ""), item.get("news_type", ""),
+                item.get("image_subjects"),
+                item.get("image_event_query", ""),
+                exclude_hashes=used)
+            if alt_url:
+                item["image_url"], item["image_width"] = alt_url, alt_w
+                item["image_hashes"] = image_hashes(alt_url)
+                item["image_verified"] = True
+                save_queue(queue)
         if item.get("image_url") and not item.get("image_verified"):
             safe, quota_err = check_image_safety(
                 item["image_url"], item.get("anime_name", ""))

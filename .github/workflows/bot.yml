@@ -1,4 +1,5 @@
 name: AniScoop Auto Publisher
+run-name: AniScoop ${{ inputs.dry_run == true && 'DRY-RUN' || 'publish' }}
 
 # Publishing slots (Africa/Algiers = UTC+1, no DST):
 #   09:30 · 12:30 · 15:30 · 18:30 · 21:00 · 22:45  (Algiers)
@@ -38,6 +39,7 @@ permissions:
 concurrency:
   group: aniscoop-publisher
   cancel-in-progress: false
+  queue: max
 
 jobs:
   guard:
@@ -83,6 +85,8 @@ jobs:
           for run in runs:
               if run.get("id") == run_id:
                   continue
+              if "DRY-RUN" in str(run.get("name") or ""):
+                  continue  # a test never covers a real slot
               started = run.get("run_started_at") or run.get("created_at")
               if not started:
                   continue
@@ -93,6 +97,25 @@ jobs:
               if run.get("conclusion") in ("failure", "cancelled",
                                             "timed_out"):
                   continue
+              # A neighbour the guard itself skipped published
+              # nothing and must not suppress this run either.
+              try:
+                  jreq = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/actions/"
+                      f"runs/{run.get('id')}/jobs",
+                      headers={"Authorization":
+                               f"Bearer {os.environ['GH_TOKEN']}",
+                               "Accept": "application/vnd.github+json"})
+                  with urllib.request.urlopen(jreq, timeout=30) as jr:
+                      jobs = json.load(jr).get("jobs", [])
+                  bot_jobs = [j for j in jobs
+                              if j.get("name") == "run-bot"]
+                  if bot_jobs and all(
+                          j.get("conclusion") == "skipped"
+                          for j in bot_jobs):
+                      continue
+              except Exception:
+                  pass
               emit("false",
                    f"Run {run.get('id')} started {started:%H:%M} UTC "
                    f"({run.get('status')}); this slot is already "
@@ -109,9 +132,11 @@ jobs:
 
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Restore bot state (Actions cache, not the repository)
+        id: restore
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -119,7 +144,7 @@ jobs:
             anime_history.json
             trailer_queue.json
             trailer_history.json
-          key: aniscoop-state-${{ github.run_id }}
+          key: aniscoop-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             aniscoop-state-
 
@@ -143,6 +168,33 @@ jobs:
         id: deps
         run: pip install -r requirements.txt -r requirements-trailers.txt
 
+      - name: Preflight required secrets (names only)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+        run: |
+          missing=""
+          for name in TELEGRAM_BOT_TOKEN TELEGRAM_CHANNEL_ID ADMIN_CHAT_ID IG_USER_ID IG_ACCESS_TOKEN; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -z "$GROQ_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ]; then
+            missing="$missing GROQ_API_KEY/OPENROUTER_API_KEY"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::warning::Missing secrets:$missing"
+            if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$ADMIN_CHAT_ID" ]; then
+              curl -s --max-time 15 -X POST \
+                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${ADMIN_CHAT_ID}" \
+                --data-urlencode "text=⚠️ AniScoop: أسرار ناقصة:$missing" > /dev/null || true
+            fi
+          fi
+
       - name: Write YouTube cookies (optional)
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
@@ -153,6 +205,7 @@ jobs:
           fi
 
       - name: Run AniScoop Bot (News)
+        timeout-minutes: 18
         env:
           NEWS_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
           RUN_ONCE: "true"
@@ -173,11 +226,13 @@ jobs:
         run: python main.py 2>&1 | tee "$RUNNER_TEMP/news.log"; test ${PIPESTATUS[0]} -eq 0
 
       - name: Run AniScoop Trailers
+        timeout-minutes: 20
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           TELEGRAM_CHANNEL_USERNAME: "ani_scoop"
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           # Video AI is separate from news AI: Gemini is the primary
           # provider for trailers (own quota); Groq/OpenRouter below are
           # only fallbacks. If the GEMINI_API_KEY secret does not exist
@@ -192,13 +247,31 @@ jobs:
           TRAILER_FORCE: ${{ inputs.force_trailer == true && 'true' || 'false' }}
         run: python trailers.py 2>&1 | tee "$RUNNER_TEMP/trailers.log"; test ${PIPESTATUS[0]} -eq 0
 
+      - name: Save bot state to Actions cache (never to the repository)
+        if: ${{ always() && inputs.dry_run != true && steps.checkout.outcome == 'success' && steps.restore.outcome == 'success' }}
+        run: |
+          for f in anime_queue.json anime_history.json trailer_queue.json trailer_history.json; do
+            [ -e "$f" ] || echo '[]' > "$f"
+          done
+
+      - name: Store bot state in cache
+        if: ${{ always() && inputs.dry_run != true && steps.checkout.outcome == 'success' && steps.restore.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            anime_queue.json
+            anime_history.json
+            trailer_queue.json
+            trailer_history.json
+          key: aniscoop-state-${{ github.run_id }}-${{ github.run_attempt }}
+
       # Run logs as a short-lived artifact: the exact Instagram/hosting
       # error stays readable after the run without admin log access.
       - name: Upload run logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: aniscoop-logs-${{ github.run_number }}
+          name: aniscoop-logs-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/news.log
             ${{ runner.temp }}/trailers.log
@@ -209,7 +282,7 @@ jobs:
         if: ${{ always() && inputs.dry_run == true }}
         uses: actions/upload-artifact@v4
         with:
-          name: aniscoop-preview
+          name: aniscoop-preview-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             trailer_preview/
             out_slides/dry_run/
@@ -238,27 +311,18 @@ jobs:
             "$RUNNER_TEMP/news.log" "$RUNNER_TEMP/trailers.log" 2>/dev/null \
             | tail -2 | sed 's/.*publish this run: //')
           [ -n "$REASON" ] || REASON="لا خبر ولا تريلر مؤهل في هذا التشغيل"
-          curl -s -X POST \
+          # Expected quiet reasons are not incidents: alerting on
+          # every gap/daily-limit/backup slot trained the owner to
+          # ignore the bot. Only unexpected silence alerts.
+          case "$REASON" in
+            *"الفاصل الزمني"*|*"الحد اليومي"*|*"خارج ساعات"*)
+              echo "Expected quiet run ($REASON); no admin alert."
+              exit 0 ;;
+          esac
+          curl -s --max-time 15 --fail -X POST \
             "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${ADMIN_CHAT_ID}" \
             --data-urlencode "text=🔕 AniScoop: تشغيل بلا نشر
           السبب: ${REASON}" > /dev/null
           echo "Admin alerted about quiet run."
 
-      - name: Save bot state to Actions cache (never to the repository)
-        if: ${{ always() && inputs.dry_run != true }}
-        run: |
-          for f in anime_queue.json anime_history.json trailer_queue.json trailer_history.json; do
-            [ -e "$f" ] || echo '[]' > "$f"
-          done
-
-      - name: Store bot state in cache
-        if: ${{ always() && inputs.dry_run != true }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            anime_queue.json
-            anime_history.json
-            trailer_queue.json
-            trailer_history.json
-          key: aniscoop-state-${{ github.run_id }}

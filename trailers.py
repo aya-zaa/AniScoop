@@ -420,9 +420,30 @@ def ydl_base_opts():
 
 
 def load_sources():
-    data = load_json(SOURCES_FILE, None)
-    channels = (data or {}).get("channels") if isinstance(data, dict) else None
-    return channels or DEFAULT_SOURCES
+    """Config file, not bot state: it is a dict with a channels list.
+
+    The state loader above only accepts a list of objects and would
+    (wrongly) treat this config as corrupt state, killing the whole
+    trailer cycle. Parse it on its own terms and fall back to the
+    built-in sources if it is missing or malformed.
+    """
+    try:
+        with open(SOURCES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return DEFAULT_SOURCES
+    except Exception as e:
+        logger.warning("trailer_sources.json unreadable (%s); "
+                       "using built-in sources", e)
+        return DEFAULT_SOURCES
+    channels = data.get("channels") if isinstance(data, dict) else None
+    valid = [c for c in (channels or [])
+             if isinstance(c, dict) and (c.get("handle") or c.get("channel_id"))]
+    if not valid:
+        logger.warning("trailer_sources.json has no valid channels; "
+                       "using built-in sources")
+        return DEFAULT_SOURCES
+    return valid
 
 
 def source_url(src):
