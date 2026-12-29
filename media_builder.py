@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -354,13 +355,118 @@ def _draw_rtl(draw, xy, text, font, fill, anchor="ra",
               stroke_width=stroke_width, stroke_fill=stroke_fill)
 
 
+def image_looks_meaningless(img: Image.Image | None) -> bool:
+    """True for a distorted/blank picture that reads as broken.
+
+    Local Pillow filter (no vision quota): rejects only the extreme
+    combination measured on a real published failure — a thresholded
+    near-binary, almost fully white, colourless, low-entropy image
+    (Psyren: white .815, near-binary .893, saturation 0, entropy 2.3)
+    versus normal artwork (Blue Box/Shanks: white <.02, entropy >7).
+    Conditions are combined so a legitimate white manga page or pale
+    poster alone is never rejected by one metric.
+    """
+    if img is None:
+        return True
+    try:
+        small = img.convert("RGB").resize((128, 128))
+        px = list(small.getdata())
+        n = len(px)
+        white = sum(1 for r, g, b in px if r > 242 and g > 242 and b > 242) / n
+        binary = sum(
+            1 for r, g, b in px
+            if max(r, g, b) - min(r, g, b) < 12 and (r > 235 or r < 25)) / n
+        mean_sat = sum(
+            0 if max(p) == 0 else (max(p) - min(p)) / max(p) for p in px) / n
+        hist = small.convert("L").histogram()
+        entropy = -sum((c / n) * math.log2(c / n) for c in hist if c)
+        return bool((binary > 0.75 and mean_sat < 0.03 and entropy < 3.5)
+                    or (white > 0.80 and entropy < 3.5))
+    except Exception:
+        return False  # never let the cheap filter kill a good picture
+
+
+def _saliency_map(img: Image.Image) -> Image.Image:
+    """Edge density + saturation + local contrast, blurred (Pillow only)."""
+    w, h = img.size
+    sw, sh = 160, max(1, round(160 * h / w))
+    small = img.convert("RGB").resize((sw, sh))
+    gray = small.convert("L")
+    edges = gray.filter(ImageFilter.FIND_EDGES).filter(
+        ImageFilter.GaussianBlur(2))
+    sat = Image.new("L", (sw, sh))
+    sat.putdata([int(255 * (0 if max(p) == 0
+                            else (max(p) - min(p)) / max(p)))
+                 for p in small.getdata()])
+    sat = sat.filter(ImageFilter.GaussianBlur(3))
+    blur = gray.filter(ImageFilter.GaussianBlur(6))
+    contrast = Image.new("L", (sw, sh))
+    contrast.putdata([min(255, abs(a - b) * 3)
+                      for a, b in zip(gray.getdata(), blur.getdata())])
+    sal = Image.new("L", (sw, sh))
+    sal.putdata([min(255, int(0.55 * e + 0.25 * s + 0.45 * c))
+                 for e, s, c in zip(edges.getdata(), sat.getdata(),
+                                    contrast.getdata())])
+    return sal.filter(ImageFilter.GaussianBlur(4))
+
+
+def _smart_crop_box(img: Image.Image, w: int, h: int,
+                    focus_y: float = 0.30) -> tuple[int, int, int, int]:
+    """Crop window around the subject, never blindly from the centre.
+
+    Sliding window (integral image) maximising saliency, with a mild
+    upper-area prior because the cover title covers the bottom ~35%.
+    A centre crop cut the Blue Box girl at the frame edge; this keeps
+    her whole. Falls back to the centre window on any failure.
+    """
+    ratio = w / h
+    if img.width / img.height > ratio:
+        cw, ch = int(img.height * ratio), img.height
+    else:
+        cw, ch = img.width, int(img.width / ratio)
+    centre = ((img.width - cw) // 2,
+              max(0, min(int((img.height - ch) * focus_y), img.height - ch)))
+    try:
+        sal = _saliency_map(img)
+        sw, sh = sal.size
+        scw = max(1, round(cw / img.width * sw))
+        sch = max(1, round(ch / img.height * sh))
+        if scw >= sw and sch >= sh:
+            return (0, 0, img.width, img.height)
+        px = list(sal.getdata())
+        integ = [[0] * (sw + 1) for _ in range(sh + 1)]
+        for y in range(sh):
+            row = 0
+            for x in range(sw):
+                row += px[y * sw + x]
+                integ[y + 1][x + 1] = integ[y][x + 1] + row
+
+        def window_sum(x, y):
+            return (integ[y + sch][x + scw] - integ[y][x + scw]
+                    - integ[y + sch][x] + integ[y][x])
+
+        best, best_xy = -1.0, centre
+        for y in range(0, sh - sch + 1):
+            for x in range(0, sw - scw + 1):
+                cx, cy = (x + scw / 2) / sw, (y + sch / 2) / sh
+                prior = (1.0 - 0.18 * abs(cy - 0.38)
+                         - 0.08 * min(abs(cx - 1 / 3), abs(cx - 2 / 3)))
+                score = window_sum(x, y) * prior
+                if score > best:
+                    best, best_xy = score, (x, y)
+        left = max(0, min(round(best_xy[0] / sw * img.width),
+                          img.width - cw))
+        top = max(0, min(round(best_xy[1] / sh * img.height),
+                         img.height - ch))
+        return (left, top, left + cw, top + ch)
+    except Exception:
+        left, top = centre
+        return (left, top, left + cw, top + ch)
+
+
 def _cover_crop(img: Image.Image, w: int, h: int, focus_y: float = 0.30) -> Image.Image:
-    scale = max(w / img.width, h / img.height)
-    resized = img.resize((round(img.width * scale), round(img.height * scale)),
-                         Image.LANCZOS)
-    left = (resized.width - w) // 2
-    top = max(0, min(int((resized.height - h) * focus_y), resized.height - h))
-    return resized.crop((left, top, left + w, top + h))
+    box = _smart_crop_box(img, w, h, focus_y)
+    return img.crop(box).resize((w, h), Image.LANCZOS)
 
 
 def _enhance(img: Image.Image) -> Image.Image:

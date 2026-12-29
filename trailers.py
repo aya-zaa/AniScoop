@@ -1595,8 +1595,10 @@ def collect_trailers():
             logger.info(f"Queued trailer ({len(queue)} waiting, hype={hype_score}, subs={sub_mode}): {title_ar}")
 
     save_history(history)
-    if added:
-        logger.info(f"Newly queued trailers: {added}")
+    # Always log the collect outcome: a silent run must be
+    # distinguishable from a dead pipeline in the run log.
+    logger.info(f"Trailer collect done: {added} newly queued, "
+                f"{len(queue)} waiting.")
 
 
 # ============================== Publish ==============================
@@ -1705,6 +1707,17 @@ async def publish_item(item, queue, history):
                         published_at=item.get("tg_published_at") or now_local().isoformat(),
                     )
                     return "published"
+                # Never drop a trailer silently: log + alert with the
+                # reason (e.g. a frame failed the safety check), so a
+                # missing video is explained, not a mystery.
+                logger.warning(
+                    f"Trailer rejected ({e.label}: {e}): "
+                    f"{item.get('title_ar')}")
+                if not DRY_RUN:
+                    _alert_admin(
+                        "⚠️ AniScoop: رُفض تريلر «"
+                        f"{item.get('title_ar', '')}» ({e.label}) "
+                        "ولن يُنشر.")
                 _finalize(queue, history, item, e.label)
                 return "rejected"
             except YouTubeBlocked:
@@ -1852,6 +1865,7 @@ async def process_queue(force=False):
         save_history(history)
 
     if not queue:
+        logger.info("Trailer queue empty; nothing to publish this run.")
         return
 
     # إعادة محاولة إنستغرام لعنصر واحد فقط في الدورة لتجنب التأخر الكبير

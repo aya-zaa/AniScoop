@@ -42,6 +42,7 @@ from telegram.request import HTTPXRequest
 from media_builder import (
     BASE_DIR,
     export_slides,
+    image_looks_meaningless,
     is_high_priority_news,
     is_public_image_ready,
     is_valid_image,
@@ -400,7 +401,7 @@ def _clean_anime_query(title_en: str) -> str:
         low = raw.lower().strip("()[]\"',.")
         if low and low not in stop and not low.isdigit():
             tokens.append(raw.strip("()[]\"',."))
-    return " ".join(tokens[:4]) or " ".join(title_en.split()[:3])
+    return " ".join(tokens[:6]) or " ".join(title_en.split()[:3])
 
 
 SUPPLEMENTARY_SOURCES = {"ComicBook Anime", "Siliconera Anime",
@@ -783,10 +784,15 @@ def check_image_safety(image_url, anime_name: str = "",
                 "Inspect this image strictly for a family-friendly anime "
                 "news audience. Set safe=false for nudity, revealing "
                 "outfits, suggestive poses, ecchi/fanservice, gore or "
-                "explicit content." + relevance + poster_rule +
+                "explicit content. Set meaningful=false if the picture "
+                "is distorted, thresholded black-and-white, mostly blank "
+                "or empty, unreadable, or so degraded it reads as broken "
+                "rather than as artwork worth showing, even if it belongs "
+                "to this anime." + relevance + poster_rule +
                 " Reply with ONLY a JSON object: "
                 "{\"safe\": true, \"relevant\": true, "
-                "\"is_poster\": true} with booleans.")},
+                "\"meaningful\": true, \"is_poster\": true} "
+                "with booleans.")},
             {"type": "image_url", "image_url": {"url": data_url}},
         ]}]
         raw = _chat_completion_with_fallback(
@@ -796,7 +802,8 @@ def check_image_safety(image_url, anime_name: str = "",
         verdict = _extract_json_object(raw)
         # Strict: the string "false" is truthy in Python and must
         # never pass a safety verdict.
-        ok = verdict.get("safe") is True
+        ok = verdict.get("safe") is True and \
+            verdict.get("meaningful") is True
         if subject or anime_name:
             ok = ok and verdict.get("relevant") is True
         if require_poster:
@@ -820,7 +827,11 @@ def _image_completeness(img) -> float:
     return area * portrait_bonus
 
 
-_VISION_CHECKS_LEFT = [10]
+# Vision budget is per item (reset in get_best_safe_image): a global
+# pool was exhausted by earlier items and later ones published with
+# no picture at all.
+_VISION_BUDGET_PER_ITEM = 8
+_VISION_CHECKS_LEFT = [_VISION_BUDGET_PER_ITEM]
 
 
 def _first_safe(candidates, anime_name="", subject="",
@@ -841,6 +852,11 @@ def _first_safe(candidates, anime_name="", subject="",
                 image_hashes(url), [{"image_hashes": exclude_hashes}]):
             continue
         img = load_image(url)  # tries upgraded full-size variant first
+        if img and image_looks_meaningless(img):
+            # Distorted/blank picture: skip before spending vision
+            # quota and fall through to the next candidate/source.
+            logger.info("Meaningless image skipped locally: %s", url[:120])
+            continue
         if img:
             ranked.append((-_image_completeness(img), position, url,
                            img.width))
@@ -892,6 +908,7 @@ def get_best_safe_image(entry, title_en, anime_name: str = "",
     designed identity cover is only for when every source fails —
     the story itself is never dropped over its picture.
     """
+    _VISION_CHECKS_LEFT[0] = _VISION_BUDGET_PER_ITEM
     anime = (anime_name or "").strip() or _clean_anime_query(title_en)
     subjects = [s.strip() for s in (subjects or []) if s and s.strip()]
     if not subjects:
@@ -966,11 +983,16 @@ def get_best_safe_image(entry, title_en, anime_name: str = "",
             stages.append(article)
         stages.append(series_stage)
 
+    tried_urls: set[str] = set()
     for label, finder, subject, need_poster in stages:
         try:
             candidates = finder()
         except Exception:
             candidates = []
+        # Poster stages re-offer the same candidates without the
+        # poster requirement; never spend vision quota twice on one URL.
+        candidates = [u for u in candidates if u not in tried_urls]
+        tried_urls.update(candidates)
         if not candidates:
             continue
         url, width = _first_safe(candidates, anime, subject,
@@ -1181,6 +1203,23 @@ def _event_from_text(text: str) -> str | None:
     announces = bool(re.search(
         r"announc|confirm|gets?\b|returns?\b|returning|sequel|"
         r"إعلان|يعلن|تأكيد|عودة", t))
+    # The season itself is the announced object ("Season 3 Announced",
+    # "Announces Season 3") versus a detail of a known season
+    # ("Season 3 Cast Announced", "Season 3 Premieres in October"):
+    # the latter are cast/premiere stories, not a new season
+    # announcement, and classifying them as one both duplicates the
+    # announcement wave and suppresses genuinely later details.
+    season_announced = bool(re.search(
+        r"\b(?:season|sequel)\s*(?:announced|confirmed)\b|"
+        r"\bannounces?\b[^.]{0,30}\b(?:season|sequel)\b|"
+        r"\bgets?\s+(?:a\s+)?(?:new\s+)?(?:\w+\s+)?season\b|"
+        r"يعلن[^.]{0,20}الموسم|إعلان الموسم", t))
+    if not season_announced:
+        if re.search(r"\bcast\b|voice actor|طاقم|مؤدي", t):
+            return "cast"
+        if re.search(r"premiere|premieres|debut|release date|"
+                     r"موعد العرض|تاريخ الإصدار", t):
+            return "premiere_date"
     if (_is_final_season(t) or season is not None) and announces:
         return "season_announcement"
     if re.search(r"premiere date|release date|debut date|"
@@ -1223,29 +1262,65 @@ def _event_type(text: str, news_type: str = "", title: str = "") -> str:
     return hint or "announcement"
 
 
+def _season_numbers(text: str) -> list[int]:
+    t = (text or "").lower()
+    nums = [int(m) for m in re.findall(r"season\s*(\d{1,2})\b", t)]
+    nums += [int(m) for m in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\s+season\b", t)]
+    nums += [int(m) for m in re.findall(r"الموسم\s*(\d{1,2})\b", t)]
+    for word, num in _ORDINAL_WORDS.items():
+        if re.search(rf"\b{re.escape(word)}\s+season\b", t) or \
+                f"الموسم {word}" in t:
+            nums.append(num)
+    return nums
+
+
 def _season_key(title: str, summary: str = ""):
     """Which season the story is about: a number, "final", or None.
 
     Headline first, and "final season" anywhere beats a season number
     mentioned as context (e.g. "announced after season 2's finale").
+    When a headline names two seasons ("season 3 announced right
+    after season 2 ends") the announced one is the higher number;
+    taking the first match fingerprinted the finale season and the
+    same announcement from another source slipped through as new.
     """
     if _is_final_season(title):
         return "final"
-    number = _season_number(title)
-    if number is not None:
-        return number
+    numbers = _season_numbers(title)
+    if numbers:
+        return max(numbers)
     if _is_final_season(summary):
         return "final"
-    return _season_number(summary)
+    numbers = _season_numbers(summary)
+    return max(numbers) if numbers else None
+
+
+# Alternate titles sources use interchangeably for the same series;
+# without unification "Ao no Hako" and "Blue Box" share zero tokens
+# and the same announcement posts twice.
+_TITLE_ALIASES = {
+    "ao no hako": "blue box",
+    "shingeki no kyojin": "attack on titan",
+    "kimetsu no yaiba": "demon slayer",
+    "boku no hero academia": "my hero academia",
+    "sousou no frieren": "frieren",
+    "kusuriya no hitorigoto": "apothecary diaries",
+    "spy x family": "spy family",
+}
 
 
 def _anime_core_tokens(title: str, anime_name: str = "") -> set[str]:
     """Anime identity tokens with event phrasing stripped.
 
-    Prefer the AI-extracted official name when available; otherwise derive
-    the core from the headline so cross-source phrasing still matches.
+    Union of the AI-extracted name and the headline core, so a story
+    filed under a romaji title still matches the same story filed
+    under its English title (and vice versa).
     """
-    source = (anime_name or "").strip() or (title or "")
+    source = f"{anime_name or ''} {title or ''}".strip()
+    lowered = source.lower()
+    for alias, canonical in _TITLE_ALIASES.items():
+        lowered = lowered.replace(alias, canonical)
+    source = lowered
     source = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", source)
     source = source.lower().replace("’", "'").replace("'", "")
     tokens = set()
@@ -1270,7 +1345,11 @@ def story_fingerprint(title: str, summary: str = "", anime_name: str = "",
     year = int(year_match.group(1)) if year_match else None
     return {
         "core": sorted(core),
-        "subjects": sorted({str(x).lower() for x in (subjects or []) if x}),
+        # Subjects distinguish cast news only; different named
+        # characters in a season announcement must not make the same
+        # announcement look like two stories.
+        "subjects": sorted({str(x).lower() for x in (subjects or []) if x})
+        if event == "cast" else [],
         "event": event,
         "season": season,
         "year": year,
@@ -1352,6 +1431,45 @@ def _seasons_compatible(a, b) -> bool:
     return "final" in (a, b)
 
 
+def _cores_match(a: dict, b: dict) -> bool:
+    core_a, core_b = set(a.get("core") or []), set(b.get("core") or [])
+    if not core_a or not core_b:
+        return False
+    overlap = len(core_a & core_b)
+    if min(len(core_a), len(core_b)) == 1:
+        return overlap == 1
+    return overlap >= 2 and overlap / min(len(core_a), len(core_b)) >= 0.8
+
+
+# One announcement wave, many detail headlines: within 72 hours the
+# same season's announcement/cast/date headlines from different
+# sources are the same story with an extra detail, not new news.
+# A poster reveal and a full trailer stay distinct milestones.
+_OVERLAP_FAMILY = {"season_announcement", "announcement", "cast",
+                   "premiere_date"}
+
+
+def _overlap_duplicate(fp: dict, record_fp: dict, when, now) -> bool:
+    if when is None or now - when > timedelta(hours=72):
+        return False
+    if fp.get("event") not in _OVERLAP_FAMILY or \
+            record_fp.get("event") not in _OVERLAP_FAMILY:
+        return False
+    if fp.get("season") is None or record_fp.get("season") is None or \
+            not _seasons_compatible(fp.get("season"),
+                                    record_fp.get("season")):
+        return False
+    year_a, year_b = fp.get("year"), record_fp.get("year")
+    if "premiere_date" in (fp.get("event"), record_fp.get("event")):
+        # A newly revealed date is real news unless both headlines
+        # already carry the same year.
+        if not year_a or year_a != year_b:
+            return False
+    elif year_a and year_b and year_a != year_b:
+        return False
+    return _cores_match(fp, record_fp)
+
+
 def _fingerprints_match(a: dict, b: dict) -> bool:
     if not _events_equivalent(a.get("event"), b.get("event")):
         return False
@@ -1392,6 +1510,8 @@ def is_duplicate_story(title: str, records: list[dict], summary: str = "",
             continue
         record_fp = _record_fingerprint(record)
         if _fingerprints_match(fp, record_fp):
+            return True
+        if _overlap_duplicate(fp, record_fp, when, now):
             return True
         if not _events_equivalent(fp.get("event"), record_fp.get("event")):
             continue  # different event about same anime is new news
@@ -1667,10 +1787,12 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             save_history(history)
             continue
 
+        used_hashes = [h for rec in known_records
+                       for h in (rec.get("image_hashes") or [])]
         image_url, image_width = get_best_safe_image(
             cand["entry"], title, ai.get("anime_name", ""), cand["source"],
             ai.get("news_type", ""), ai.get("image_subjects"),
-            ai.get("image_event_query", ""))
+            ai.get("image_event_query", ""), exclude_hashes=used_hashes)
         # No trustworthy relevant image is not a reason to drop the
         # news: the carousel falls back to a designed identity cover
         # (still >= 2 slides) rather than an unrelated picture.
@@ -2225,6 +2347,7 @@ def _finalize_item(queue, history, item, ig_published, published_at,
         "hype_score": item.get("hype_score", 5),
         "final_score": item.get("final_score"),
         "source": item.get("source"), "media_mode": "carousel",
+        "image_fallback_designed": bool(item.get("image_fallback_designed")),
         "image_url": item.get("image_url"),
         "image_hashes": item.get("image_hashes") or
         (image_hashes(item["image_url"]) if item.get("image_url") else []),
@@ -2361,6 +2484,7 @@ def build_evergreen_item(schedules: list, now: datetime) -> dict | None:
                       + "\n\nوش راك تستنى أكثر؟ 👀"),
         "details": details,
         "image_url": rows[0][4],
+        "image_candidates": [r[4] for r in rows if r[4]],
         "is_urgent": False,
         "tier": "evergreen",
     }
@@ -2410,11 +2534,22 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
         return False
     if not item:
         return False
-    if item.get("image_url"):
-        safe, _quota = check_image_safety(item["image_url"])
-        if not safe or image_already_used(
-                image_hashes(item["image_url"]), history):
-            item["image_url"] = None  # designed no-image carousel instead
+    item["image_url"] = None
+    for cover in item.get("image_candidates") or []:
+        cover_img = load_image(cover, exact=True)
+        if cover_img is None or image_looks_meaningless(cover_img):
+            continue
+        if image_already_used(image_hashes(cover), history + queue):
+            continue
+        safe, _quota = check_image_safety(cover, item.get("anime_name", ""))
+        if safe:
+            item["image_url"] = cover
+            break
+    if not item["image_url"]:
+        item["image_fallback_designed"] = True
+        _alert_admin_sync(
+            "⚠️ AniScoop: منشور الحلقات القادمة سيُنشر بغلاف مصمم "
+            "بلا صورة أنمي، لم تنجح أي صورة بديلة.")
     try:
         slide_paths, _mode = await asyncio.to_thread(
             export_slides, _build_news_payload_for_slides(item),
@@ -2433,6 +2568,7 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
         "link": link, "title_en": item["title_en"],
         "title_ar": item["title_ar"], "status": item["status"],
         "news_type": "episode", "source": "AniList",
+        "image_fallback_designed": bool(item.get("image_fallback_designed")),
         "media_mode": "carousel",
         "image_url": item.get("image_url"),
         "image_hashes": image_hashes(item["image_url"])
@@ -2560,7 +2696,7 @@ async def process_queue():
                 logger.info("Blocked duplicate poster at publish: %s",
                             item.get("title_en"))
                 continue
-            used = [h for rec in history
+            used = [h for rec in history + queue if rec is not item
                     for h in (rec.get("image_hashes") or [])]
             alt_url, alt_w = get_best_safe_image(
                 {"_images": item.get("entry_images") or []},
@@ -2578,7 +2714,7 @@ async def process_queue():
                         item.get("title_en"))
 
         if not item.get("image_url"):
-            used = [h for rec in history
+            used = [h for rec in history + queue if rec is not item
                     for h in (rec.get("image_hashes") or [])]
             alt_url, alt_w = get_best_safe_image(
                 {"_images": item.get("entry_images") or []},
@@ -2593,19 +2729,55 @@ async def process_queue():
                 item["image_verified"] = True
                 save_queue(queue)
         if item.get("image_url") and not item.get("image_verified"):
-            safe, quota_err = check_image_safety(
-                item["image_url"], item.get("anime_name", ""))
+            current_img = load_image(item["image_url"], exact=True)
+            if current_img is not None and \
+                    image_looks_meaningless(current_img):
+                safe, quota_err = False, False
+            else:
+                safe, quota_err = check_image_safety(
+                    item["image_url"], item.get("anime_name", ""))
             if safe:
                 item["image_verified"] = True
                 save_queue(queue)
             elif quota_err:
                 return
-            elif is_high_priority_news(item):
-                item["image_url"] = None
             else:
-                item["queue_state"] = "rejected_image"
+                # Rejected/meaningless picture: search a relevant
+                # alternate excluding every used image before any
+                # designed-cover fallback.
+                used = [h for rec in history + queue if rec is not item
+                        for h in (rec.get("image_hashes") or [])]
+                alt_url, alt_w = get_best_safe_image(
+                    {"_images": item.get("entry_images") or []},
+                    item.get("title_en", ""), item.get("anime_name", ""),
+                    item.get("source", ""), item.get("news_type", ""),
+                    item.get("image_subjects"),
+                    item.get("image_event_query", ""),
+                    exclude_hashes=used + (item.get("image_hashes") or []))
+                if alt_url:
+                    item["image_url"], item["image_width"] = alt_url, alt_w
+                    item["image_hashes"] = image_hashes(alt_url)
+                    item["image_verified"] = True
+                    save_queue(queue)
+                elif is_high_priority_news(item):
+                    item["image_url"] = None
+                    item["image_hashes"] = []
+                    save_queue(queue)
+                else:
+                    item["queue_state"] = "rejected_image"
+                    save_queue(queue)
+                    continue
+        if not item.get("image_url"):
+            # Designed cover is the last resort, never silent.
+            item["image_fallback_designed"] = True
+            if not item.get("image_fallback_alerted"):
+                item["image_fallback_alerted"] = True
                 save_queue(queue)
-                continue
+                _alert_admin_sync(
+                    "⚠️ AniScoop: خبر «"
+                    + str(item.get("title_ar") or item.get("title_en", ""))
+                    + "» سيُنشر بغلاف مصمم بلا صورة أنمي، لم تنجح أي "
+                      "صورة بديلة بعد إعادة البحث.")
 
         try:
             slide_paths, _mode = await asyncio.to_thread(
