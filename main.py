@@ -40,7 +40,6 @@ from telegram import Bot, InputMediaPhoto
 from telegram.request import HTTPXRequest
 
 from log_scrub import install_log_scrub, scrub_text
-from log_scrub import install_log_scrub, scrub_text
 from media_builder import (
     BASE_DIR,
     export_slides,
@@ -56,7 +55,6 @@ from media_builder import (
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AniScoop")
-install_log_scrub()
 install_log_scrub()
 
 load_dotenv()
@@ -2423,8 +2421,9 @@ def _can_publish(item, history, queue) -> tuple[bool, str]:
         if not item.get("is_urgent") and now.hour >= 22:
             # Last slot of the day (22:45) sits 1h45 after the 21:00
             # slot; a strict 2h gap would silently waste it every
-            # day.  100 minutes still spaces the evening posts.
-            needed = min(needed, 100 * 60)
+            # day.  90 minutes still spaces the evening posts and
+            # leaves slack if the 21:00 post itself ran late.
+            needed = min(needed, 90 * 60)
         if gap < needed:
             return False, f"الفاصل الزمني لم ينتهِ (باقي ~{int((needed-gap)//60)} دقيقة)"
         if item.get("tier") == "reserve" and not item.get("is_urgent") \

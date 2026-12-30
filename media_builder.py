@@ -23,6 +23,8 @@ from urllib.parse import urlparse
 import requests
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
+from text_wrap import wrap_text
+
 logger = logging.getLogger("AniScoop.Media")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -323,44 +325,9 @@ def _text_width(draw, text, font) -> float:
 
 
 def _wrap(draw, text, font, max_width, max_lines) -> list[str]:
-    # Keep short Latin names ("Jujutsu Kaisen") together only while
-    # the joined unit still fits; gluing a whole Latin title into
-    # one "word" pushed it outside the slide.
-    raw_words = text.split()
-    words = []
-    for word in raw_words:
-        if words and re.fullmatch(r"[A-Za-z0-9:'.-]+", word) \
-                and re.fullmatch(r"[A-Za-z0-9:'.-]+", words[-1].split()[-1]) \
-                and _text_width(draw, f"{words[-1]} {word}", font) <= max_width:
-            words[-1] = f"{words[-1]} {word}"
-        else:
-            words.append(word)
-    # Split any single unit still wider than the slide, by chars.
-    split_words = []
-    for word in words:
-        while _text_width(draw, word, font) > max_width and len(word) > 1:
-            cut = max(1, int(len(word) * max_width /
-                             max(1.0, _text_width(draw, word, font))))
-            while cut > 1 and _text_width(draw, word[:cut], font) > max_width:
-                cut -= 1
-            split_words.append(word[:cut])
-            word = word[cut:]
-        split_words.append(word)
-    lines, current = [], ""
-    for word in split_words:
-        trial = f"{current} {word}".strip()
-        if current and _text_width(draw, trial, font) > max_width:
-            lines.append(current)
-            current = word
-            if len(lines) >= max_lines:
-                break
-        else:
-            current = trial
-    if current and len(lines) < max_lines:
-        lines.append(current)
-    elif len(lines) >= max_lines and current:
-        lines[-1] = lines[-1].rstrip(" .،") + "…"
-    return lines
+    # Shared implementation (text_wrap.py) so slides and the Reel
+    # overlay can never drift apart again.
+    return wrap_text(draw, text, font, max_width, max_lines)
 
 
 def _draw_rtl(draw, xy, text, font, fill, anchor="ra",

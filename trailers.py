@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 
 import video_ai
 from log_scrub import install_log_scrub, scrub_text
+from text_wrap import wrap_text
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AniScoop.Trailers")
@@ -729,30 +730,15 @@ def _make_reel_overlay(workdir, kind, title_ar, hook_ar="", subs_used=True):
                   stroke_width=2, stroke_fill=(0, 0, 0, 180))
         title_y = 300
 
-    # Title, wrapped and centred under the badge (still in the black band).
+    # Title, wrapped and centred under the badge (still in the black
+    # band).  Shared wrap_text: the old local copy glued a whole
+    # Latin title into one unit wider than the 1080px frame.
     title = fix_arabic_terms(re.sub(r"\s+", " ", (title_ar or "")).strip())
+    lines, title_font, size = [], font(40), 40
     for size in (58, 52, 46, 40):
         title_font = font(size)
-        raw_words = title.split()
-        words = []
-        for word in raw_words:
-            if words and re.fullmatch(r"[A-Za-z0-9:'.-]+", word) \
-                    and re.fullmatch(r"[A-Za-z0-9:'.-]+", words[-1].split()[-1]):
-                words[-1] = f"{words[-1]} {word}"
-            else:
-                words.append(word)
-        lines, current = [], ""
-        for word in words:
-            trial = f"{current} {word}".strip()
-            if current and draw.textlength(trial, font=title_font,
-                                           direction="rtl", language="ar") > 920:
-                lines.append(current)
-                current = word
-            else:
-                current = trial
-        if current:
-            lines.append(current)
-        if len(lines) <= 3 or size == 40:
+        if len(wrap_text(draw, title, title_font, 920, 99)) <= 3 or size == 40:
+            lines = wrap_text(draw, title, title_font, 920, 3)
             break
     y = title_y
     for line in lines[:3]:
@@ -1442,13 +1428,70 @@ def decide_ig_mode(item):
     return "reel"
 
 
+_TRAILER_KIND_PATTERNS = (
+    ("teaser", re.compile(r"\bteaser\b|ティザー", re.I)),
+    ("pv", re.compile(r"\bpv\b|本\s*pv|第\d+弾\s*pv", re.I)),
+    ("trailer", re.compile(r"\btrailer\b|予告|特報", re.I)),
+)
+_TRAILER_DEDUPE_WINDOW_DAYS = 7
+
+
 def _trailer_title_key(title: str) -> str:
-    """Normalised trailer identity across channels/re-uploads."""
-    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", (title or "").lower())
+    """Normalised trailer identity across channels/re-uploads.
+
+    The announcement kind (teaser / trailer / PV) and the season
+    number are part of the identity: a teaser and the later official
+    trailer are different announcements, and so are trailers for
+    different seasons.  The old key deleted both, so the official
+    trailer after a teaser was skipped as a "duplicate" forever.
+    """
+    raw = (title or "").lower()
+    kind, kind_pos = "", None
+    for name, pattern in _TRAILER_KIND_PATTERNS:
+        m = pattern.search(raw)
+        if m and (kind_pos is None or m.start() < kind_pos):
+            kind, kind_pos = name, m.start()
+    season = ""
+    m = (re.search(r"\bseason\s*(\d+)\b", raw)
+         or re.search(r"\b(\d+)(?:st|nd|rd|th)\s+season\b", raw)
+         or re.search(r"第(\d+)期", raw))
+    if m:
+        season = f"season{m.group(1)}"
+    elif re.search(r"\bfinal\s+season\b", raw):
+        season = "seasonfinal"
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", raw)
+    text = re.sub(r"\b(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|"
+                  r"final\s+season)\b", " ", text)
     text = re.sub(r"\b(official|trailer|teaser|pv|video|anime|"
                   r"crunchyroll|netflix|aniplex|toho|kadokawa|mappa)\b",
                   " ", text)
-    return " ".join(re.findall(r"[a-z0-9]+|[\u3040-\u30ff\u4e00-\u9fff]+", text))
+    base = " ".join(re.findall(
+        r"[a-z0-9]+|[\u3040-\u30ff\u4e00-\u9fff]+", text))
+    return "|".join(part for part in (base, kind, season) if part)
+
+
+def _recent_trailer_title_keys(history, queue, now=None):
+    """Title keys that may block a new trailer.
+
+    Only trailers actually published within the last few days, plus
+    everything still queued.  Rejected/skipped history must never
+    block a later announcement, and an old published trailer must
+    not block a genuinely new one months later.
+    """
+    now = now or now_local()
+    keys = set()
+    for r in history:
+        if r.get("status") != "نُشر" and not r.get("tg_published"):
+            continue
+        ts = parse_ts(r.get("published_at") or r.get("tg_published_at"))
+        if not ts or (now - ts).total_seconds() > \
+                _TRAILER_DEDUPE_WINDOW_DAYS * 86400:
+            continue
+        keys.add(_trailer_title_key(r.get("title_en", "")))
+    for q in queue:
+        keys.add(_trailer_title_key(q.get("title_en", "")))
+    keys.discard("")
+    return keys
 
 
 # ============================== Collect ==============================
@@ -1461,9 +1504,7 @@ def collect_trailers():
     cold_start = not known
     # Same trailer re-uploaded by another official channel: dedupe
     # on the normalised title as well as the video id.
-    known_titles = {_trailer_title_key(r.get("title_en", ""))
-                    for r in history + queue}
-    known_titles.discard("")
+    known_titles = _recent_trailer_title_keys(history, queue)
     added = 0
 
     for src in load_sources():
@@ -1914,9 +1955,11 @@ async def process_queue(force=False):
                       or now.isoformat())
     ig_pending = [i for i in queue if i.get("tg_message_id")]
     if ig_pending and (force or _in_active_hours(now.hour)):
+        acted = False
         for it in ig_pending:
             result = await publish_item(it, queue, history)
             if result != "blocked":
+                acted = True
                 break
             if not it.get("blocked_alerted"):
                 it["blocked_alerted"] = True
@@ -1925,7 +1968,10 @@ async def process_queue(force=False):
                     "⚠️ AniScoop: تحميل تريلر «" +
                     str(it.get("title_ar", "")) +
                     "» محظور من YouTube؛ سيُجرَّب ما بعده ولن يوقف الطابور.")
-        return  # one Instagram action per run; no back-to-back reel
+        if acted:
+            return  # one Instagram action per run; no back-to-back reel
+        # Every IG-pending item is blocked: fall through so a new
+        # trailer behind them still gets its turn this run.
 
     ok, why = can_publish_now(history, queue, now, force)
     if not ok:
