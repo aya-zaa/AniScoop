@@ -39,6 +39,8 @@ from openai import OpenAI
 from telegram import Bot, InputMediaPhoto
 from telegram.request import HTTPXRequest
 
+from log_scrub import install_log_scrub, scrub_text
+from log_scrub import install_log_scrub, scrub_text
 from media_builder import (
     BASE_DIR,
     export_slides,
@@ -54,6 +56,8 @@ from media_builder import (
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AniScoop")
+install_log_scrub()
+install_log_scrub()
 
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -250,12 +254,7 @@ def save_queue(queue):
 
 def _sanitize_error(text) -> str:
     """Never let a token ride into logs, alerts or saved history."""
-    out = str(text)
-    for secret in (TELEGRAM_BOT_TOKEN, IG_ACCESS_TOKEN, GROQ_API_KEY,
-                   OPENROUTER_API_KEY):
-        if secret:
-            out = out.replace(secret, "***")
-    return re.sub(r"access_token=[^&\s'\"]+", "access_token=***", out)
+    return scrub_text(text)
 
 
 def _alert_admin_sync(text: str) -> None:
@@ -1306,6 +1305,8 @@ _TITLE_ALIASES = {
     "sousou no frieren": "frieren",
     "kusuriya no hitorigoto": "apothecary diaries",
     "spy x family": "spy family",
+    "jjk": "jujutsu kaisen",
+    "dan da dan": "dandadan",
 }
 
 
@@ -1560,6 +1561,13 @@ def image_hashes(source) -> list[str]:
     if img is None:
         return []
     img = img.convert("RGB")
+    # Near-solid images all hash to ~zero bits and would falsely
+    # match each other; they carry no identity worth deduping.
+    gray_small = img.convert("L").resize((32, 32))
+    px = list(gray_small.getdata())
+    mean = sum(px) / len(px)
+    if (sum((p - mean) ** 2 for p in px) / len(px)) ** 0.5 < 8:
+        return []
     w, h = img.size
     variants = [img]
     side = min(w, h)
@@ -1603,6 +1611,27 @@ def image_already_used(hashes: list[str], records: list[dict],
         if _hashes_match(hashes, record.get("image_hashes") or []):
             return True
     return False
+
+
+def _used_image_hashes(records, exclude=None) -> list:
+    """Hashes of images used inside the dedupe window only.
+
+    Passing every hash in the last 600 records with no timestamp
+    banned a picture forever; the 21-day window must apply at
+    selection time too, not only in image_already_used.
+    """
+    now = now_local()
+    out = []
+    for rec in records:
+        if exclude is not None and rec is exclude:
+            continue
+        if not _record_counts(rec):
+            continue
+        when = _record_time(rec)
+        if when and now - when > timedelta(days=DEDUPE_WINDOW_DAYS):
+            continue
+        out.extend(rec.get("image_hashes") or [])
+    return out
 
 
 def _pre_score(title: str, summary: str, trending: set[str]) -> float:
@@ -1787,8 +1816,7 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             save_history(history)
             continue
 
-        used_hashes = [h for rec in known_records
-                       for h in (rec.get("image_hashes") or [])]
+        used_hashes = _used_image_hashes(known_records)
         image_url, image_width = get_best_safe_image(
             cand["entry"], title, ai.get("anime_name", ""), cand["source"],
             ai.get("news_type", ""), ai.get("image_subjects"),
@@ -1813,8 +1841,7 @@ def collect_news_to_queue(dry_run: bool = False) -> None:
             # New story, recycled picture: find a different relevant
             # picture instead of publishing text-only slides.
             logger.info("Duplicate image; searching alternate: %s", title)
-            used = [h for rec in known_records
-                    for h in (rec.get("image_hashes") or [])]
+            used = _used_image_hashes(known_records)
             image_url, image_width = get_best_safe_image(
                 cand["entry"], title, ai.get("anime_name", ""),
                 cand["source"], ai.get("news_type", ""),
@@ -2393,6 +2420,11 @@ def _can_publish(item, history, queue) -> tuple[bool, str]:
     if times:
         gap = (now - times[-1]).total_seconds()
         needed = URGENT_GAP_SECONDS if item.get("is_urgent") else NORMAL_GAP_SECONDS
+        if not item.get("is_urgent") and now.hour >= 22:
+            # Last slot of the day (22:45) sits 1h45 after the 21:00
+            # slot; a strict 2h gap would silently waste it every
+            # day.  100 minutes still spaces the evening posts.
+            needed = min(needed, 100 * 60)
         if gap < needed:
             return False, f"الفاصل الزمني لم ينتهِ (باقي ~{int((needed-gap)//60)} دقيقة)"
         if item.get("tier") == "reserve" and not item.get("is_urgent") \
@@ -2558,7 +2590,26 @@ async def maybe_publish_evergreen(queue, history, bot) -> bool:
         await _send_telegram_slides(bot, TELEGRAM_CHANNEL_ID, slide_paths,
                                     caption_html)
     except Exception as e:
-        logger.warning("Evergreen publish failed: %s", e)
+        if any(k in str(e).lower() for k in
+               ("timed out", "timeout", "network", "connection")):
+            # The album may already be live: record it as uncertain
+            # so tomorrow's evergreen never repeats it, and alert.
+            history.append({
+                "link": link, "title_en": item["title_en"],
+                "title_ar": item["title_ar"], "status": item["status"],
+                "news_type": "episode", "source": "AniList",
+                "tg_published": True, "tg_uncertain": True,
+                "ig_published": False,
+                "published_at": now.isoformat(),
+            })
+            save_history(history)
+            _alert_admin_sync(
+                "⚠️ AniScoop: إرسال منشور الحلقات القادمة غير مؤكد "
+                "(timeout) — تحققي من القناة قبل أي نشر يدوي.")
+            logger.warning("Evergreen send uncertain, recorded: %s",
+                           _sanitize_error(e))
+            return True
+        logger.warning("Evergreen publish failed: %s", _sanitize_error(e))
         return False
     ig_ok, ig_err = False, "missing credentials"
     if IG_USER_ID and IG_ACCESS_TOKEN:
@@ -2696,8 +2747,7 @@ async def process_queue():
                 logger.info("Blocked duplicate poster at publish: %s",
                             item.get("title_en"))
                 continue
-            used = [h for rec in history + queue if rec is not item
-                    for h in (rec.get("image_hashes") or [])]
+            used = _used_image_hashes(history + queue, exclude=item)
             alt_url, alt_w = get_best_safe_image(
                 {"_images": item.get("entry_images") or []},
                 item.get("title_en", ""), item.get("anime_name", ""),
@@ -2714,8 +2764,7 @@ async def process_queue():
                         item.get("title_en"))
 
         if not item.get("image_url"):
-            used = [h for rec in history + queue if rec is not item
-                    for h in (rec.get("image_hashes") or [])]
+            used = _used_image_hashes(history + queue, exclude=item)
             alt_url, alt_w = get_best_safe_image(
                 {"_images": item.get("entry_images") or []},
                 item.get("title_en", ""), item.get("anime_name", ""),
@@ -2745,8 +2794,7 @@ async def process_queue():
                 # Rejected/meaningless picture: search a relevant
                 # alternate excluding every used image before any
                 # designed-cover fallback.
-                used = [h for rec in history + queue if rec is not item
-                        for h in (rec.get("image_hashes") or [])]
+                used = _used_image_hashes(history + queue, exclude=item)
                 alt_url, alt_w = get_best_safe_image(
                     {"_images": item.get("entry_images") or []},
                     item.get("title_en", ""), item.get("anime_name", ""),

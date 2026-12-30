@@ -25,9 +25,11 @@ import requests
 from dotenv import load_dotenv
 
 import video_ai
+from log_scrub import install_log_scrub, scrub_text
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AniScoop.Trailers")
+install_log_scrub()
 
 load_dotenv()
 
@@ -206,7 +208,7 @@ def _alert_admin(text):
             data={"chat_id": ADMIN_CHAT_ID, "text": text[:3500]},
             timeout=15)
     except Exception as e:
-        logger.warning(f"Admin alert failed: {e}")
+        logger.warning(f"Admin alert failed: {scrub_text(e)}")
 
 
 def now_local():
@@ -1440,10 +1442,28 @@ def decide_ig_mode(item):
     return "reel"
 
 
+def _trailer_title_key(title: str) -> str:
+    """Normalised trailer identity across channels/re-uploads."""
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", (title or "").lower())
+    text = re.sub(r"\b(official|trailer|teaser|pv|video|anime|"
+                  r"crunchyroll|netflix|aniplex|toho|kadokawa|mappa)\b",
+                  " ", text)
+    return " ".join(re.findall(r"[a-z0-9]+|[\u3040-\u30ff\u4e00-\u9fff]+", text))
+
+
 # ============================== Collect ==============================
 def collect_trailers():
     history, queue = load_history(), load_queue()
     known = {h.get("video_id") for h in history} | {q.get("video_id") for q in queue}
+    # Cold start is decided once, before any rejection is recorded:
+    # otherwise the first skipped video flips the age limit from
+    # 3 to 14 days and old trailers flood a fresh state.
+    cold_start = not known
+    # Same trailer re-uploaded by another official channel: dedupe
+    # on the normalised title as well as the video id.
+    known_titles = {_trailer_title_key(r.get("title_en", ""))
+                    for r in history + queue}
+    known_titles.discard("")
     added = 0
 
     for src in load_sources():
@@ -1475,6 +1495,12 @@ def collect_trailers():
                 known.add(vid)
                 continue
 
+            title_key = _trailer_title_key(title)
+            if title_key and title_key in known_titles:
+                history.append({"video_id": vid, "title_en": title,
+                                "status": "تخطي - نفس الإعلان من قناة أخرى"})
+                known.add(vid)
+                continue
             try:
                 meta = fetch_video_meta(vid)
             except YouTubeBlocked:
@@ -1497,7 +1523,7 @@ def collect_trailers():
             if len(upload_date) == 8 and upload_date.isdigit():
                 try:
                     uploaded = datetime.strptime(upload_date, "%Y%m%d")
-                    max_age_days = 14 if known else 3
+                    max_age_days = 3 if cold_start else 14
                     if (datetime.now() - uploaded).days > max_age_days:
                         history.append({"video_id": vid, "title_en": title,
                                         "status": "تخطي - فيديو قديم"})
@@ -1589,6 +1615,7 @@ def collect_trailers():
                 "queued_at": now_local().isoformat(),
             })
             known.add(vid)
+            known_titles.add(title_key)
             added += 1
             save_queue(queue)
             save_history(history)
@@ -1870,8 +1897,34 @@ async def process_queue(force=False):
 
     # إعادة محاولة إنستغرام لعنصر واحد فقط في الدورة لتجنب التأخر الكبير
     ig_pending = [i for i in queue if i.get("tg_message_id")]
+    # An IG-pending item whose download is blocked must not starve
+    # everything behind it forever: alert once, try the next item,
+    # and finalize it for manual posting after a week.
+    for it in list(ig_pending):
+        queued = parse_ts(it.get("queued_at")) or now
+        if (now - queued).total_seconds() > 7 * 24 * 3600:
+            _alert_admin(
+                "⚠️ AniScoop: تريلر «" + str(it.get("title_ar", "")) +
+                "» منشور في Telegram منذ أسبوع وInstagram لم يكتمل؛ "
+                "أُغلق للنشر اليدوي.")
+            _finalize(queue, history, it, "نُشر", tg_published=True,
+                      ig_published=False, ig_mode="ig_failed_manual",
+                      tg_message_id=it.get("tg_message_id"),
+                      published_at=it.get("tg_published_at")
+                      or now.isoformat())
+    ig_pending = [i for i in queue if i.get("tg_message_id")]
     if ig_pending and (force or _in_active_hours(now.hour)):
-        await publish_item(ig_pending[0], queue, history)
+        for it in ig_pending:
+            result = await publish_item(it, queue, history)
+            if result != "blocked":
+                break
+            if not it.get("blocked_alerted"):
+                it["blocked_alerted"] = True
+                save_queue(queue)
+                _alert_admin(
+                    "⚠️ AniScoop: تحميل تريلر «" +
+                    str(it.get("title_ar", "")) +
+                    "» محظور من YouTube؛ سيُجرَّب ما بعده ولن يوقف الطابور.")
         return  # one Instagram action per run; no back-to-back reel
 
     ok, why = can_publish_now(history, queue, now, force)
@@ -1886,7 +1939,16 @@ async def process_queue(force=False):
         if attempts >= MAX_PUBLISH_ATTEMPTS_PER_RUN:
             break
         result = await publish_item(it, queue, history)
-        if result in ("published", "blocked"):
+        if result == "blocked":
+            if not it.get("blocked_alerted"):
+                it["blocked_alerted"] = True
+                save_queue(queue)
+                _alert_admin(
+                    "⚠️ AniScoop: تحميل تريلر «" +
+                    str(it.get("title_ar", "")) +
+                    "» محظور من YouTube؛ سيُجرَّب ما بعده ولن يوقف الطابور.")
+            continue
+        if result == "published":
             break
         if result != "rejected":
             attempts += 1

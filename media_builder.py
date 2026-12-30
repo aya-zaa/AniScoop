@@ -323,16 +323,31 @@ def _text_width(draw, text, font) -> float:
 
 
 def _wrap(draw, text, font, max_width, max_lines) -> list[str]:
+    # Keep short Latin names ("Jujutsu Kaisen") together only while
+    # the joined unit still fits; gluing a whole Latin title into
+    # one "word" pushed it outside the slide.
     raw_words = text.split()
     words = []
-    for word in raw_words:  # keep "Jujutsu Kaisen" style names on one line
+    for word in raw_words:
         if words and re.fullmatch(r"[A-Za-z0-9:'.-]+", word) \
-                and re.fullmatch(r"[A-Za-z0-9:'.-]+", words[-1].split()[-1]):
+                and re.fullmatch(r"[A-Za-z0-9:'.-]+", words[-1].split()[-1]) \
+                and _text_width(draw, f"{words[-1]} {word}", font) <= max_width:
             words[-1] = f"{words[-1]} {word}"
         else:
             words.append(word)
-    lines, current = [], ""
+    # Split any single unit still wider than the slide, by chars.
+    split_words = []
     for word in words:
+        while _text_width(draw, word, font) > max_width and len(word) > 1:
+            cut = max(1, int(len(word) * max_width /
+                             max(1.0, _text_width(draw, word, font))))
+            while cut > 1 and _text_width(draw, word[:cut], font) > max_width:
+                cut -= 1
+            split_words.append(word[:cut])
+            word = word[cut:]
+        split_words.append(word)
+    lines, current = [], ""
+    for word in split_words:
         trial = f"{current} {word}".strip()
         if current and _text_width(draw, trial, font) > max_width:
             lines.append(current)
@@ -567,7 +582,8 @@ def _render_cover(slide, img, index, total) -> Image.Image:
     for size in (72, 66, 60, 54, 48):
         font = _font(size, "ExtraBold")
         lines = _wrap(draw, slide["title"], font, max_w, max_lines=4)
-        if len(lines) <= 3 or size == 48:
+        fits = all(_text_width(draw, ln, font) <= max_w for ln in lines)
+        if (len(lines) <= 3 and fits) or size == 48:
             break
     line_h = int(size * 1.32)
     meta = slide.get("meta", "")
@@ -627,10 +643,16 @@ def _render_details(slide, img, index, total) -> Image.Image:
     _draw_badge(draw, SLIDE_W - 48, 52, slide["badge"], accent)
 
     margin, max_w, y = 72, SLIDE_W - 188, 240
-    title_font = _font(56, "ExtraBold")
-    for line in _wrap(draw, slide["title"], title_font, max_w, max_lines=3):
+    for tsize in (56, 50, 44, 38):
+        title_font = _font(tsize, "ExtraBold")
+        title_lines = _wrap(draw, slide["title"], title_font, max_w,
+                            max_lines=3)
+        if all(_text_width(draw, ln, title_font) <= max_w
+               for ln in title_lines) or tsize == 38:
+            break
+    for line in title_lines:
         _draw_rtl(draw, (SLIDE_W - margin, y), line, title_font, PAPER, anchor="ra")
-        y += 76
+        y += int(tsize * 1.36)
     y += 28
     draw.rounded_rectangle([SLIDE_W - margin - 150, y, SLIDE_W - margin, y + 10],
                            radius=5, fill=accent)
